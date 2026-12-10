@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -211,5 +212,70 @@ func TestNegotiateSubprotocolAndAccept(t *testing.T) {
 	}
 	if got := NegotiateSubprotocol([]string{"ocpp1.6"}, []string{"ocpp2.0.1", "ocpp1.6"}); got != "ocpp1.6" {
 		t.Fatalf("NegotiateSubprotocol = %q, want ocpp1.6", got)
+	}
+}
+
+func TestDialRejectsCRLF(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		name string
+		url  string
+		opts DialOptions
+	}{
+		{"url_cr", "ws://127.0.0.1:8080/a\rb", DialOptions{}},
+		{"url_lf", "ws://127.0.0.1:8080/a\nb", DialOptions{}},
+		{"subproto_crlf", "ws://127.0.0.1:8080/ok", DialOptions{Subprotocols: []string{"ocpp1.6\r\nX-Injected: 1"}}},
+		{"header_name_crlf", "ws://127.0.0.1:8080/ok", DialOptions{Headers: http.Header{"X-Bad\r\nName": {"val"}}}},
+		{"header_val_crlf", "ws://127.0.0.1:8080/ok", DialOptions{Headers: http.Header{"X-Test": {"val\r\nEvil: 1"}}}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c, err := Dial(ctx, tc.url, tc.opts)
+			if err == nil {
+				_ = c.Close()
+				t.Fatalf("expected Dial to reject %s", tc.name)
+			}
+			if !errors.Is(err, ErrBadHandshake) && !strings.Contains(err.Error(), "control character") {
+				t.Fatalf("unexpected error for %s: %v", tc.name, err)
+			}
+		})
+	}
+}
+
+type deadlineTrackingConn struct {
+	net.Conn
+	mu             sync.Mutex
+	writeDeadlines []time.Time
+}
+
+func (d *deadlineTrackingConn) Write(p []byte) (int, error) { return len(p), nil }
+func (d *deadlineTrackingConn) Close() error                { return nil }
+func (d *deadlineTrackingConn) SetWriteDeadline(t time.Time) error {
+	d.mu.Lock()
+	d.writeDeadlines = append(d.writeDeadlines, t)
+	d.mu.Unlock()
+	return nil
+}
+
+func TestWriteFrameSetsWriteDeadline(t *testing.T) {
+	dc := &deadlineTrackingConn{}
+	c := &Conn{
+		conn:     dc,
+		isServer: true,
+		maxFrame: DefaultMaxFrameBytes,
+	}
+	if err := c.WritePong([]byte("hi")); err != nil {
+		t.Fatalf("WritePong: %v", err)
+	}
+	dc.mu.Lock()
+	defer dc.mu.Unlock()
+	if len(dc.writeDeadlines) < 2 {
+		t.Fatalf("expected SetWriteDeadline set and cleared, got %v", dc.writeDeadlines)
+	}
+	if dc.writeDeadlines[0].IsZero() {
+		t.Fatal("expected non-zero 5s write deadline before frame write")
+	}
+	if !dc.writeDeadlines[len(dc.writeDeadlines)-1].IsZero() {
+		t.Fatal("expected write deadline cleared after frame write")
 	}
 }

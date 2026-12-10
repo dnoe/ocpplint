@@ -768,19 +768,30 @@ func FormatScaled(val int64, decimals int) string {
 	if decimals <= 0 {
 		return strconv.FormatInt(val, 10)
 	}
-	scale := int64(1)
-	for i := 0; i < decimals; i++ {
-		scale *= 10
-	}
 	sign := ""
 	u := uint64(val)
 	if val < 0 {
 		sign = "-"
 		u = uint64(-val)
 	}
-	whole := u / uint64(scale)
-	frac := u % uint64(scale)
-	return fmt.Sprintf("%s%d.%0*d", sign, whole, decimals, frac)
+	if decimals <= 18 {
+		scale := uint64(1)
+		for i := 0; i < decimals; i++ {
+			scale *= 10
+		}
+		whole := u / scale
+		frac := u % scale
+		return fmt.Sprintf("%s%d.%0*d", sign, whole, decimals, frac)
+	}
+	if decimals > 64 {
+		decimals = 64
+	}
+	digits := strconv.FormatUint(u, 10)
+	if len(digits) <= decimals {
+		return sign + "0." + strings.Repeat("0", decimals-len(digits)) + digits
+	}
+	split := len(digits) - decimals
+	return sign + digits[:split] + "." + digits[split:]
 }
 
 // ParseDecimalScaled parses a base-10 string like "11.040" into integer units * 10^decimals

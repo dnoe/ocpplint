@@ -115,3 +115,24 @@ func TestBuildCallAndResultAndError(t *testing.T) {
 		t.Fatalf("parsed error = %+v, %v", me, err)
 	}
 }
+
+func TestFormatScaledLargeDecimals(t *testing.T) {
+	if got := FormatScaled(123, 0); got != "123" {
+		t.Fatalf("decimals=0 got %q", got)
+	}
+	if got := FormatScaled(-45, 2); got != "-0.45" {
+		t.Fatalf("decimals=2 negative got %q", got)
+	}
+	if got := FormatScaled(1234567890123456789, 18); got != "1.234567890123456789" {
+		t.Fatalf("decimals=18 got %q", got)
+	}
+	if got := FormatScaled(42, 64); len(got) == 0 || got[:2] != "0." || got[len(got)-2:] != "42" {
+		t.Fatalf("decimals=64 got %q", got)
+	}
+	if got := FormatScaled(-9223372036854775808, 64); got[0] != '-' {
+		t.Fatalf("decimals=64 MinInt64 got %q", got)
+	}
+	if got := FormatScaled(7, 1000); got == "" {
+		t.Fatal("decimals=1000 returned empty string")
+	}
+}

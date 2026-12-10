@@ -190,10 +190,12 @@ func Upgrade(w http.ResponseWriter, r *http.Request, subprotocols []string) (*Co
 	}
 	sb.WriteString("\r\n")
 
+	_ = netConn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 	if _, err := io.WriteString(netConn, sb.String()); err != nil {
 		_ = netConn.Close()
 		return nil, fmt.Errorf("ws: write 101 response: %w", err)
 	}
+	_ = netConn.SetWriteDeadline(time.Time{})
 
 	var br *bufio.Reader
 	pooled := false
@@ -217,9 +219,40 @@ func Upgrade(w http.ResponseWriter, r *http.Request, subprotocols []string) (*Co
 
 // Dial connects to a ws:// or wss:// endpoint and performs an RFC 6455 client handshake.
 func Dial(ctx context.Context, rawURL string, opts DialOptions) (*Conn, error) {
+	if strings.ContainsAny(rawURL, "\r\n") {
+		return nil, fmt.Errorf("%w: invalid CR/LF in URL", ErrBadHandshake)
+	}
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil {
 		return nil, fmt.Errorf("ws: parse url: %w", err)
+	}
+	if strings.ContainsAny(u.Host, "\r\n") {
+		return nil, fmt.Errorf("%w: invalid CR/LF in host", ErrBadHandshake)
+	}
+	reqPath := u.EscapedPath()
+	if reqPath == "" {
+		reqPath = "/"
+	}
+	if u.RawQuery != "" {
+		reqPath += "?" + u.RawQuery
+	}
+	if strings.ContainsAny(reqPath, "\r\n") {
+		return nil, fmt.Errorf("%w: invalid CR/LF in path", ErrBadHandshake)
+	}
+	for _, sp := range opts.Subprotocols {
+		if strings.ContainsAny(sp, "\r\n") {
+			return nil, fmt.Errorf("%w: invalid CR/LF in subprotocol", ErrBadHandshake)
+		}
+	}
+	for k, vals := range opts.Headers {
+		if strings.ContainsAny(k, "\r\n:") {
+			return nil, fmt.Errorf("%w: invalid header name", ErrBadHandshake)
+		}
+		for _, v := range vals {
+			if strings.ContainsAny(v, "\r\n") {
+				return nil, fmt.Errorf("%w: invalid CR/LF in header value", ErrBadHandshake)
+			}
+		}
 	}
 	scheme := strings.ToLower(u.Scheme)
 	if scheme != "ws" && scheme != "wss" {
@@ -269,14 +302,6 @@ func Dial(ctx context.Context, rawURL string, opts DialOptions) (*Conn, error) {
 		return nil, err
 	}
 	wsKey := base64.StdEncoding.EncodeToString(keyRaw[:])
-
-	reqPath := u.EscapedPath()
-	if reqPath == "" {
-		reqPath = "/"
-	}
-	if u.RawQuery != "" {
-		reqPath += "?" + u.RawQuery
-	}
 
 	user := opts.Username
 	pass := opts.Password
@@ -724,6 +749,8 @@ func (c *Conn) writeFrame(fin bool, op byte, payload []byte) error {
 	if c.closed.Load() {
 		return ErrClosed
 	}
+	_ = c.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	defer func() { _ = c.conn.SetWriteDeadline(time.Time{}) }()
 
 	var hdr [14]byte
 	hdrLen := 2
