@@ -2,6 +2,8 @@
 
 Zero-dependency OCPP 1.6-J & OCPP 2.0.1 virtual EV charger CLI simulator (`sim`), stateful `.jsonl` trace linter (`check`), offline fault/measurand encyclopedia (`explain`), PII/secret redactor (`redact`), zero-float `int64` normalizer (`normalize`), stdio MCP server (`mcp`), pure-stdlib RFC 6455 WebSocket stack (`pkg/ws`), and golden conformance suite (`pkg/conformance` + `ocppconform`).
 
+**[ocpphook.dev](https://ocpphook.dev)** (Live OCPP Inspector) · **[Hardware & Error Docs](https://ocpphook.dev/docs)** · **[LLMs.txt](https://ocpphook.dev/llms.txt)**
+
 ## Install
 
 ```bash
@@ -47,6 +49,16 @@ ocpplint mcp
 ocppconform --profile offline
 ocppconform --base-url https://api.ocpphook.dev --web-url https://ocpphook.dev --profile public
 ```
+
+## OCPP Protocol & Charger Guides (`ocpphook.dev/docs`)
+
+- [OCPP-J `CALLERROR` Codes Explained (`FormationViolation` vs `FormatViolation`)](https://ocpphook.dev/docs/ocpp-callerror-codes-explained)
+- [ChargePointErrorCode & Hardware Vendor Fault Troubleshooting](https://ocpphook.dev/docs/charge-point-error-codes-troubleshooting)
+- [OCPP 1.6-J vs 2.0.1 JSON-RPC Framing & 1-In-Flight Mutex Rules](https://ocpphook.dev/docs/ocpp-1-6j-vs-2-0-1-json-rpc-framing)
+- [`MeterValues` Wh Reconciliation & 4G Offline Replay Guide](https://ocpphook.dev/docs/metervalues-wh-reconciliation-offline-replay)
+- [Virtual EV Charger CLI Simulator for CI & Local Testing](https://ocpphook.dev/docs/virtual-ev-charger-simulator-cli)
+- [Wallbox Pulsar Plus / Commander OCPP 1.6-J Setup](https://ocpphook.dev/docs/wallbox-pulsar-ocpp-setup)
+- [Complete OCPP Docs Index](https://ocpphook.dev/docs) · [LLMs.txt](https://ocpphook.dev/llms.txt)
 
 ## Exit Codes
 
