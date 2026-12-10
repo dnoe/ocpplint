@@ -1,6 +1,7 @@
 package rpc
 
 import (
+	"errors"
 	"slices"
 	"testing"
 )
@@ -134,5 +135,132 @@ func TestFormatScaledLargeDecimals(t *testing.T) {
 	}
 	if got := FormatScaled(7, 1000); got == "" {
 		t.Fatal("decimals=1000 returned empty string")
+	}
+}
+
+func TestMultiplierConversionsAndPowerRounding(t *testing.T) {
+	if v, err := ConvertEnergyWhWithMultiplier("48.215", "Wh", 3); err != nil || v != 48215 {
+		t.Fatalf("ConvertEnergyWhWithMultiplier(48.215 Wh, +3) = %d, %v", v, err)
+	}
+	if v, err := ConvertPowerMilliwattsWithMultiplier("11.04", "W", 3); err != nil || v != 11040000 {
+		t.Fatalf("ConvertPowerMilliwattsWithMultiplier(11.04 W, +3) = %d, %v", v, err)
+	}
+	if v, err := ConvertCurrentMilliampsWithMultiplier("165", "A", -1); err != nil || v != 16500 {
+		t.Fatalf("ConvertCurrentMilliampsWithMultiplier(165 A, -1) = %d, %v", v, err)
+	}
+	// Negative effectiveScale with Half-Up rounding and large intermediate value (no overflow).
+	if v, err := ConvertEnergyWhWithMultiplier("48500", "Wh", -3); err != nil || v != 49 {
+		t.Fatalf("ConvertEnergyWhWithMultiplier(48500 Wh, -3) = %d, want 49, err=%v", v, err)
+	}
+	if v, err := ConvertEnergyWhWithMultiplier("48499.9", "Wh", -3); err != nil || v != 48 {
+		t.Fatalf("ConvertEnergyWhWithMultiplier(48499.9 Wh, -3) = %d, want 48, err=%v", v, err)
+	}
+	if v, err := ConvertEnergyWhWithMultiplier("9223372036854775807000", "Wh", -3); err != nil || v != 9223372036854775807 {
+		t.Fatalf("large negative multiplier shift = %d, %v", v, err)
+	}
+	// Clamped multiplier [-9, 9].
+	if v, err := ConvertEnergyWhWithMultiplier("1", "Wh", 99); err != nil || v != 1000000000 {
+		t.Fatalf("clamped +99 multiplier = %d, %v", v, err)
+	}
+	if v, err := ConvertEnergyWhWithMultiplier("1000000000", "Wh", -99); err != nil || v != 1 {
+		t.Fatalf("clamped -99 multiplier = %d, %v", v, err)
+	}
+
+	// PowerKW half-up rounding vs truncation (11040500 mW -> 11.041 kW).
+	raw := []byte(`[2,"p1","MeterValues",{"connectorId":1,"meterValue":[{"timestamp":"2026-12-09T23:40:04Z","sampledValue":[{"value":"11040500","measurand":"Power.Active.Import","unit":"mW"}]}]}]`)
+	msg, err := ParseMessage(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nf, err := NormalizeCall(Version16, msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if nf.Metrics.PowerActiveImportMw != 11040500 || nf.Metrics.PowerKW != "11.041" {
+		t.Fatalf("PowerKW = %q (%d mW), want 11.041", nf.Metrics.PowerKW, nf.Metrics.PowerActiveImportMw)
+	}
+}
+
+func TestMultiPhaseStopTransactionAndLatestTimestamp(t *testing.T) {
+	// Unphased + L1/L2/L3=0 preserves unphased.
+	rawUnphased := []byte(`[2,"m1","MeterValues",{"connectorId":1,"meterValue":[{"timestamp":"2026-12-09T23:10:00Z","sampledValue":[{"value":"7360","measurand":"Power.Active.Import","unit":"W"},{"value":"3680","measurand":"Power.Active.Import","phase":"L1","unit":"W"},{"value":"3680","measurand":"Power.Active.Import","phase":"L2","unit":"W"},{"value":"0","measurand":"Power.Active.Import","phase":"L3","unit":"W"},{"value":"32","measurand":"Current.Import","unit":"A"},{"value":"0","measurand":"Current.Import","phase":"L3","unit":"A"}]}]}]`)
+	m1, err := ParseMessage(rawUnphased)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nf1, err := NormalizeCall(Version16, m1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if nf1.Metrics.PowerActiveImportMw != 7360000 || nf1.Metrics.CurrentImportMa != 32000 {
+		t.Fatalf("unphased preference failed: power=%d current=%d", nf1.Metrics.PowerActiveImportMw, nf1.Metrics.CurrentImportMa)
+	}
+
+	// Phased-only sums power across distinct phases and takes max for current/voltage/frequency.
+	rawPhased := []byte(`[2,"m2","MeterValues",{"connectorId":1,"meterValue":[{"timestamp":"2026-12-09T23:10:00Z","sampledValue":[{"value":"3680","measurand":"Power.Active.Import","phase":"L1","unit":"W"}]},{"timestamp":"2026-12-09T23:15:00Z","sampledValue":[{"value":"3680","measurand":"Power.Active.Import","phase":"L2","unit":"W"},{"value":"0","measurand":"Power.Active.Import","phase":"L3","unit":"W"},{"value":"16","measurand":"Current.Import","phase":"L1","unit":"A"},{"value":"0","measurand":"Current.Import","phase":"L3","unit":"A"},{"value":"232","measurand":"Voltage","phase":"L1","unit":"V"},{"value":"0","measurand":"Voltage","phase":"L3","unit":"V"},{"value":"50","measurand":"Frequency","phase":"L1","unit":"Hz"},{"value":"0","measurand":"Frequency","phase":"L3","unit":"Hz"}]}]}]`)
+	m2, err := ParseMessage(rawPhased)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nf2, err := NormalizeCall(Version16, m2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if nf2.Metrics.PowerActiveImportMw != 7360000 || nf2.Metrics.CurrentImportMa != 16000 || nf2.Metrics.VoltageMv != 232000 || nf2.Metrics.FrequencyMhz != 50000 {
+		t.Fatalf("phased aggregation failed: %+v", nf2.Metrics)
+	}
+	if nf2.ChargerTimestamp != "2026-12-09T23:15:00Z" {
+		t.Fatalf("ChargerTimestamp = %q, want latest 2026-12-09T23:15:00Z", nf2.ChargerTimestamp)
+	}
+
+	// StopTransaction meterStop must not be clobbered by transactionData.
+	rawStop := []byte(`[2,"s1","StopTransaction",{"transactionId":42,"meterStop":15500,"timestamp":"2026-12-09T23:30:00Z","transactionData":[{"timestamp":"2026-12-09T23:00:00Z","sampledValue":[{"value":"1000","context":"Transaction.Begin","measurand":"Energy.Active.Import.Register","unit":"Wh"}]}]}]`)
+	ms, err := ParseMessage(rawStop)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nfs, err := NormalizeCall(Version16, ms)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if nfs.Metrics.EnergyRegisterWh != 15500 {
+		t.Fatalf("StopTransaction EnergyRegisterWh = %d, want 15500", nfs.Metrics.EnergyRegisterWh)
+	}
+}
+
+func TestFramingValidationAndParseMessageForGateway(t *testing.T) {
+	// UniqueID > 36 rejected, but ParseMessageForGateway returns extracted UniqueID and TypeID.
+	longID := "1234567890123456789012345678901234567"
+	_, uid, tid, err := ParseMessageForGateway([]byte(`[2,"` + longID + `","Heartbeat",{}]`))
+	if !errors.Is(err, ErrInvalidFrame) || uid != longID || tid != MessageTypeCall {
+		t.Fatalf("long uniqueId: uid=%q tid=%d err=%v", uid, tid, err)
+	}
+
+	// Non-object payload rejected while preserving UniqueID.
+	_, uid, tid, err = ParseMessageForGateway([]byte(`[2,"u-arr","BootNotification",[1,2,3]]`))
+	var pe *ParseError
+	if !errors.Is(err, ErrInvalidFrame) || !errors.As(err, &pe) || uid != "u-arr" || tid != MessageTypeCall || pe.Code != "FormationViolation" {
+		t.Fatalf("array payload: uid=%q tid=%d pe=%+v err=%v", uid, tid, pe, err)
+	}
+
+	// Unsupported TypeID returns ErrUnsupportedTypeID + UniqueID.
+	_, uid, tid, err = ParseMessageForGateway([]byte(`[9,"u-bad","Heartbeat",{}]`))
+	if !errors.Is(err, ErrUnsupportedTypeID) || uid != "u-bad" || tid != 9 {
+		t.Fatalf("bad typeId: uid=%q tid=%d err=%v", uid, tid, err)
+	}
+
+	// Non-string ErrorDescription rejected.
+	if _, err := ParseMessage([]byte(`[4,"u1","GenericError",123,{}]`)); !errors.Is(err, ErrInvalidFrame) {
+		t.Fatalf("expected ErrInvalidFrame for int errorDescription, got %v", err)
+	}
+
+	// Null payload and 4-element CALLERROR record quirks.
+	mNull, err := ParseMessage([]byte(`[2,"q1","Heartbeat",null]`))
+	if err != nil || string(mNull.Payload) != `{}` || !slices.Contains(mNull.QuirksRepaired, "coerced_null_payload") {
+		t.Fatalf("null payload quirk failed: %+v err=%v", mNull, err)
+	}
+	m4, err := ParseMessage([]byte(`[4,"q2","GenericError","busy"]`))
+	if err != nil || string(m4.ErrorDetails) != `{}` || !slices.Contains(m4.QuirksRepaired, "coerced_4elem_callerror") {
+		t.Fatalf("4-elem CALLERROR quirk failed: %+v err=%v", m4, err)
 	}
 }

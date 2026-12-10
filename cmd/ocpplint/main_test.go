@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/dnoe/ocpplint/pkg/rpc"
@@ -133,4 +134,138 @@ func TestCLISubcommandsAndSim(t *testing.T) {
 	// Verify JSON validity of MCP output lines
 	var dummy map[string]any
 	_ = json.Unmarshal([]byte(`{}`), &dummy)
+}
+
+func TestSim201StrictSchemaCompliance(t *testing.T) {
+	var schemaMu sync.Mutex
+	var schemaErrs []string
+	recordSchemaErr := func(msg string) {
+		schemaMu.Lock()
+		schemaErrs = append(schemaErrs, msg)
+		schemaMu.Unlock()
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := ws.Upgrade(w, r, []string{"ocpp2.0.1"})
+		if err != nil {
+			return
+		}
+		defer c.Close()
+
+		for {
+			raw, err := c.ReadText()
+			if err != nil {
+				return
+			}
+			msg, err := rpc.ParseMessage(raw)
+			if err != nil || msg.TypeID != rpc.MessageTypeCall {
+				continue
+			}
+			var payload map[string]any
+			_ = json.Unmarshal(msg.Payload, &payload)
+
+			switch msg.Action {
+			case "StatusNotification":
+				st, _ := payload["connectorStatus"].(string)
+				switch st {
+				case "Available", "Occupied", "Reserved", "Unavailable", "Faulted":
+				default:
+					recordSchemaErr("invalid 2.0.1 connectorStatus: " + st)
+				}
+			case "TransactionEvent":
+				txInfo, _ := payload["transactionInfo"].(map[string]any)
+				if cs, _ := txInfo["chargingState"].(string); cs == "" {
+					recordSchemaErr("missing transactionInfo.chargingState")
+				}
+				mvList, _ := payload["meterValue"].([]any)
+				for _, mvRaw := range mvList {
+					mv, _ := mvRaw.(map[string]any)
+					svList, _ := mv["sampledValue"].([]any)
+					for _, svRaw := range svList {
+						sv, _ := svRaw.(map[string]any)
+						if _, hasLegacyUnit := sv["unit"]; hasLegacyUnit {
+							recordSchemaErr("legacy 1.6 unit field forbidden in 2.0.1 TransactionEvent")
+						}
+						uom, _ := sv["unitOfMeasure"].(map[string]any)
+						if u, _ := uom["unit"].(string); u == "" {
+							recordSchemaErr("missing unitOfMeasure.unit in 2.0.1 TransactionEvent")
+						}
+					}
+				}
+			}
+
+			var reply []byte
+			switch msg.Action {
+			case "BootNotification":
+				reply, _ = rpc.BuildCallResult(msg.UniqueID, map[string]any{"status": "Accepted", "currentTime": "2026-12-09T23:00:00Z", "interval": 300})
+			case "Authorize":
+				reply, _ = rpc.BuildCallResult(msg.UniqueID, map[string]any{"idTokenInfo": map[string]any{"status": "Accepted"}})
+			default:
+				reply, _ = rpc.BuildCallResult(msg.UniqueID, map[string]any{})
+			}
+			_ = c.WriteText(reply)
+		}
+	}))
+	defer srv.Close()
+
+	var out, errBuf bytes.Buffer
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/demo/CP-201"
+	code := run([]string{"sim", "--proto", "ocpp2.0.1", "--target", wsURL, "--cp-id", "CP-201", "--flow", "boot,plug,auth:TAG01,charge:16A:10m,unplug", "--offline-burst", "1"}, nil, &out, &errBuf, http.DefaultClient)
+	srv.Close()
+	if code != 0 {
+		t.Fatalf("sim 2.0.1 exit %d: %s", code, errBuf.String())
+	}
+	schemaMu.Lock()
+	defer schemaMu.Unlock()
+	if len(schemaErrs) > 0 {
+		t.Fatalf("sim 2.0.1 violated strict schema: %v", schemaErrs)
+	}
+}
+
+func TestRedactSaltJSONNormalizeJSONLAndMCPPingNotification(t *testing.T) {
+	var out, errBuf bytes.Buffer
+
+	// --version checks 0.1.3
+	if code := run([]string{"--version"}, nil, &out, &errBuf, http.DefaultClient); code != 0 || !strings.Contains(out.String(), "0.1.3") {
+		t.Fatalf("--version = %q (code=%d), want 0.1.3", out.String(), code)
+	}
+
+	// redact --salt --json
+	out.Reset()
+	errBuf.Reset()
+	in := `[2,"1","ChangeConfiguration",{"key":"AuthorizationKey","value":"secret-pw"}]`
+	if code := run([]string{"redact", "--salt", "my-salt", "--json", "-"}, strings.NewReader(in), &out, &errBuf, http.DefaultClient); code != 0 {
+		t.Fatalf("redact --salt --json exit %d: %s", code, errBuf.String())
+	}
+	if strings.Contains(out.String(), "secret-pw") || !strings.Contains(out.String(), `"redacted"`) {
+		t.Fatalf("unexpected redact --json output: %s", out.String())
+	}
+
+	// normalize multi-line .jsonl
+	out.Reset()
+	errBuf.Reset()
+	jsonl := `[2,"1","BootNotification",{"chargePointVendor":"ABB","chargePointModel":"Terra"}]
+[3,"1",{"status":"Accepted","currentTime":"2026-12-09T23:00:00Z","interval":300}]
+[2,"2","MeterValues",{"connectorId":1,"meterValue":[{"timestamp":"2026-12-09T23:01:00Z","sampledValue":[{"value":"2.5","measurand":"Energy.Active.Import.Register","unit":"kWh"}]}]}]
+`
+	if code := run([]string{"normalize", "-"}, strings.NewReader(jsonl), &out, &errBuf, http.DefaultClient); code != 0 {
+		t.Fatalf("normalize jsonl exit %d: %s", code, errBuf.String())
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 2 || !strings.Contains(out.String(), "2500") {
+		t.Fatalf("expected 2 normalized JSON lines with 2500 Wh, got:\n%s", out.String())
+	}
+
+	// MCP ping and JSON-RPC 2.0 notification (missing id must produce zero response)
+	out.Reset()
+	errBuf.Reset()
+	mcpIn := `{"jsonrpc":"2.0","method":"custom/notify"}
+{"jsonrpc":"2.0","id":7,"method":"ping"}
+`
+	if code := run([]string{"mcp"}, strings.NewReader(mcpIn), &out, &errBuf, http.DefaultClient); code != 0 {
+		t.Fatalf("mcp exit %d: %s", code, errBuf.String())
+	}
+	mcpLines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(mcpLines) != 1 || !strings.Contains(mcpLines[0], `"id":7`) || !strings.Contains(mcpLines[0], `"result":{}`) {
+		t.Fatalf("expected single ping response and silent notification, got:\n%s", out.String())
+	}
 }

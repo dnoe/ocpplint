@@ -33,6 +33,29 @@ var (
 	ErrUnsupportedTypeID = errors.New("rpc: unsupported MessageTypeId")
 )
 
+// ParseError describes an OCPP-J framing failure while preserving any extracted
+// UniqueID and MessageTypeId so gateways can reply with a targeted CALLERROR.
+type ParseError struct {
+	UniqueID string
+	TypeID   int
+	Code     string
+	Err      error
+}
+
+func (e *ParseError) Error() string {
+	if e == nil || e.Err == nil {
+		return ""
+	}
+	return e.Err.Error()
+}
+
+func (e *ParseError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
 // Message represents a decoded OCPP-J CALL, CALLRESULT, or CALLERROR frame.
 type Message struct {
 	TypeID           int             `json:"type_id"`
@@ -93,40 +116,92 @@ type NormalizedFrame struct {
 
 // ParseMessage decodes a raw OCPP-J JSON array without using floating-point numbers.
 func ParseMessage(raw []byte) (*Message, error) {
+	msg, _, _, err := ParseMessageForGateway(raw)
+	return msg, err
+}
+
+// ParseMessageForGateway decodes an OCPP-J frame and also returns any extracted
+// UniqueID and MessageTypeId on error so WebSocket gateways can emit a valid CALLERROR.
+func ParseMessageForGateway(raw []byte) (*Message, string, int, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || trimmed[0] != '[' {
-		return nil, ErrInvalidFrame
+		return nil, "", 0, &ParseError{Code: "FormationViolation", Err: ErrInvalidFrame}
 	}
 
 	var elems []json.RawMessage
 	if err := json.Unmarshal(trimmed, &elems); err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrInvalidFrame, err)
-	}
-	if len(elems) < 3 {
-		return nil, fmt.Errorf("%w: expected at least 3 elements, got %d", ErrInvalidFrame, len(elems))
+		return nil, "", 0, &ParseError{Code: "FormationViolation", Err: fmt.Errorf("%w: %v", ErrInvalidFrame, err)}
 	}
 
-	typeID, coercedType, err := parseIntLenient(elems[0])
-	if err != nil {
-		return nil, fmt.Errorf("%w: messageTypeId: %v", ErrInvalidFrame, err)
+	var typeID int64
+	var coercedType bool
+	var typeErr error
+	if len(elems) >= 1 {
+		typeID, coercedType, typeErr = parseIntLenient(elems[0])
 	}
+
+	var uniqueID string
+	var uniqueErr error
+	var coercedUnique bool
+	if len(elems) >= 2 {
+		tUID := bytes.TrimSpace(elems[1])
+		if len(tUID) > 0 && tUID[0] == '"' {
+			uniqueErr = json.Unmarshal(tUID, &uniqueID)
+		} else {
+			// Lenient fallback for numeric uniqueId quirk.
+			if n, _, err2 := parseIntLenient(elems[1]); err2 == nil {
+				uniqueID = strconv.FormatInt(n, 10)
+				coercedUnique = true
+			} else {
+				uniqueErr = errors.New("uniqueId must be string")
+			}
+		}
+	}
+
+	if len(elems) < 3 {
+		return nil, uniqueID, int(typeID), &ParseError{
+			UniqueID: uniqueID,
+			TypeID:   int(typeID),
+			Code:     "ProtocolError",
+			Err:      fmt.Errorf("%w: expected at least 3 elements, got %d", ErrInvalidFrame, len(elems)),
+		}
+	}
+	if typeErr != nil {
+		return nil, uniqueID, 0, &ParseError{
+			UniqueID: uniqueID,
+			Code:     "ProtocolError",
+			Err:      fmt.Errorf("%w: messageTypeId: %v", ErrInvalidFrame, typeErr),
+		}
+	}
+	if uniqueErr != nil {
+		return nil, "", int(typeID), &ParseError{
+			TypeID: int(typeID),
+			Code:   "FormationViolation",
+			Err:    fmt.Errorf("%w: uniqueId: %v", ErrInvalidFrame, uniqueErr),
+		}
+	}
+	if uniqueID == "" {
+		return nil, "", int(typeID), &ParseError{
+			TypeID: int(typeID),
+			Code:   "FormationViolation",
+			Err:    fmt.Errorf("%w: empty uniqueId", ErrInvalidFrame),
+		}
+	}
+	if len(uniqueID) > 36 {
+		return nil, uniqueID, int(typeID), &ParseError{
+			UniqueID: uniqueID,
+			TypeID:   int(typeID),
+			Code:     "FormationViolation",
+			Err:      fmt.Errorf("%w: uniqueId length %d exceeds 36", ErrInvalidFrame, len(uniqueID)),
+		}
+	}
+
 	var quirks []string
 	if coercedType {
 		quirks = append(quirks, "coerced_string_message_type_id")
 	}
-
-	var uniqueID string
-	if err := json.Unmarshal(elems[1], &uniqueID); err != nil {
-		// Lenient fallback for numeric uniqueId quirk.
-		if n, _, err2 := parseIntLenient(elems[1]); err2 == nil {
-			uniqueID = strconv.FormatInt(n, 10)
-			quirks = append(quirks, "coerced_numeric_unique_id")
-		} else {
-			return nil, fmt.Errorf("%w: uniqueId: %v", ErrInvalidFrame, err)
-		}
-	}
-	if uniqueID == "" {
-		return nil, fmt.Errorf("%w: empty uniqueId", ErrInvalidFrame)
+	if coercedUnique {
+		quirks = append(quirks, "coerced_numeric_unique_id")
 	}
 
 	msg := &Message{
@@ -139,36 +214,122 @@ func ParseMessage(raw []byte) (*Message, error) {
 	switch msg.TypeID {
 	case MessageTypeCall:
 		if len(elems) != 4 {
-			return nil, fmt.Errorf("%w: CALL requires 4 elements, got %d", ErrInvalidFrame, len(elems))
+			return nil, uniqueID, msg.TypeID, &ParseError{
+				UniqueID: uniqueID,
+				TypeID:   msg.TypeID,
+				Code:     "FormationViolation",
+				Err:      fmt.Errorf("%w: CALL requires 4 elements, got %d", ErrInvalidFrame, len(elems)),
+			}
 		}
-		if err := json.Unmarshal(elems[2], &msg.Action); err != nil || strings.TrimSpace(msg.Action) == "" {
-			return nil, fmt.Errorf("%w: invalid action", ErrInvalidFrame)
+		tAct := bytes.TrimSpace(elems[2])
+		if len(tAct) == 0 || tAct[0] != '"' || json.Unmarshal(tAct, &msg.Action) != nil || strings.TrimSpace(msg.Action) == "" {
+			return nil, uniqueID, msg.TypeID, &ParseError{
+				UniqueID: uniqueID,
+				TypeID:   msg.TypeID,
+				Code:     "FormationViolation",
+				Err:      fmt.Errorf("%w: invalid action", ErrInvalidFrame),
+			}
 		}
-		msg.Payload = normalizeJSONObject(elems[3])
+		p, q, err := normalizeJSONObjectStrict(elems[3])
+		if err != nil {
+			return nil, uniqueID, msg.TypeID, &ParseError{
+				UniqueID: uniqueID,
+				TypeID:   msg.TypeID,
+				Code:     "FormationViolation",
+				Err:      err,
+			}
+		}
+		msg.Payload = p
+		if q != "" {
+			msg.QuirksRepaired = append(msg.QuirksRepaired, q)
+		}
 	case MessageTypeCallResult:
 		if len(elems) != 3 {
-			return nil, fmt.Errorf("%w: CALLRESULT requires 3 elements, got %d", ErrInvalidFrame, len(elems))
+			return nil, uniqueID, msg.TypeID, &ParseError{
+				UniqueID: uniqueID,
+				TypeID:   msg.TypeID,
+				Code:     "FormationViolation",
+				Err:      fmt.Errorf("%w: CALLRESULT requires 3 elements, got %d", ErrInvalidFrame, len(elems)),
+			}
 		}
-		msg.Payload = normalizeJSONObject(elems[2])
+		p, q, err := normalizeJSONObjectStrict(elems[2])
+		if err != nil {
+			return nil, uniqueID, msg.TypeID, &ParseError{
+				UniqueID: uniqueID,
+				TypeID:   msg.TypeID,
+				Code:     "FormationViolation",
+				Err:      err,
+			}
+		}
+		msg.Payload = p
+		if q != "" {
+			msg.QuirksRepaired = append(msg.QuirksRepaired, q)
+		}
 	case MessageTypeCallError:
 		if len(elems) < 4 || len(elems) > 5 {
-			return nil, fmt.Errorf("%w: CALLERROR requires 4 or 5 elements, got %d", ErrInvalidFrame, len(elems))
+			return nil, uniqueID, msg.TypeID, &ParseError{
+				UniqueID: uniqueID,
+				TypeID:   msg.TypeID,
+				Code:     "FormationViolation",
+				Err:      fmt.Errorf("%w: CALLERROR requires 4 or 5 elements, got %d", ErrInvalidFrame, len(elems)),
+			}
 		}
-		if err := json.Unmarshal(elems[2], &msg.ErrorCode); err != nil || msg.ErrorCode == "" {
-			return nil, fmt.Errorf("%w: invalid errorCode", ErrInvalidFrame)
+		tCode := bytes.TrimSpace(elems[2])
+		if len(tCode) == 0 || tCode[0] != '"' || json.Unmarshal(tCode, &msg.ErrorCode) != nil || strings.TrimSpace(msg.ErrorCode) == "" {
+			return nil, uniqueID, msg.TypeID, &ParseError{
+				UniqueID: uniqueID,
+				TypeID:   msg.TypeID,
+				Code:     "FormationViolation",
+				Err:      fmt.Errorf("%w: invalid errorCode", ErrInvalidFrame),
+			}
 		}
-		if err := json.Unmarshal(elems[3], &msg.ErrorDescription); err != nil {
-			msg.ErrorDescription = ""
+		tDesc := bytes.TrimSpace(elems[3])
+		if len(tDesc) == 0 || tDesc[0] != '"' || json.Unmarshal(tDesc, &msg.ErrorDescription) != nil {
+			return nil, uniqueID, msg.TypeID, &ParseError{
+				UniqueID: uniqueID,
+				TypeID:   msg.TypeID,
+				Code:     "FormationViolation",
+				Err:      fmt.Errorf("%w: errorDescription must be a JSON string", ErrInvalidFrame),
+			}
 		}
 		if len(elems) == 5 {
-			msg.ErrorDetails = normalizeJSONObject(elems[4])
+			d, q, err := normalizeJSONObjectStrict(elems[4])
+			if err != nil {
+				return nil, uniqueID, msg.TypeID, &ParseError{
+					UniqueID: uniqueID,
+					TypeID:   msg.TypeID,
+					Code:     "FormationViolation",
+					Err:      err,
+				}
+			}
+			msg.ErrorDetails = d
+			if q != "" {
+				msg.QuirksRepaired = append(msg.QuirksRepaired, q)
+			}
 		} else {
 			msg.ErrorDetails = json.RawMessage(`{}`)
+			msg.QuirksRepaired = append(msg.QuirksRepaired, "coerced_4elem_callerror")
 		}
 	default:
-		return nil, fmt.Errorf("%w: %d", ErrUnsupportedTypeID, msg.TypeID)
+		return nil, uniqueID, msg.TypeID, &ParseError{
+			UniqueID: uniqueID,
+			TypeID:   msg.TypeID,
+			Code:     "MessageTypeNotSupported",
+			Err:      fmt.Errorf("%w: %d", ErrUnsupportedTypeID, msg.TypeID),
+		}
 	}
-	return msg, nil
+	return msg, msg.UniqueID, msg.TypeID, nil
+}
+
+func normalizeJSONObjectStrict(raw json.RawMessage) (json.RawMessage, string, error) {
+	t := bytes.TrimSpace(raw)
+	if len(t) == 0 || bytes.Equal(t, []byte("null")) {
+		return json.RawMessage(`{}`), "coerced_null_payload", nil
+	}
+	if t[0] != '{' {
+		return nil, "", fmt.Errorf("%w: payload/details must be a JSON object", ErrInvalidFrame)
+	}
+	return json.RawMessage(append([]byte(nil), t...)), "", nil
 }
 
 func normalizeJSONObject(raw json.RawMessage) json.RawMessage {
@@ -226,9 +387,23 @@ func DetectVersion(hint Version, action string, payload json.RawMessage) Version
 		return hint
 	}
 	switch action {
-	case "TransactionEvent", "RequestStartTransaction", "RequestStopTransaction", "SetVariables", "GetVariables", "NotifyEvent", "SecurityEventNotification":
+	case "TransactionEvent", "RequestStartTransaction", "RequestStopTransaction",
+		"SetVariables", "GetVariables", "NotifyEvent", "SecurityEventNotification",
+		"GetBaseReport", "SetDisplayMessage", "ClearDisplayMessage", "GetDisplayMessages",
+		"NotifyDisplayMessages", "NotifyReport", "NotifyMonitoringReport",
+		"GetMonitoringReport", "GetReport", "GetTransactionStatus", "GetChargingProfiles",
+		"ReportChargingProfiles", "ReservationStatusUpdate", "ClearedChargingLimit",
+		"NotifyChargingLimit", "NotifyEVChargingNeeds", "NotifyEVChargingSchedule",
+		"NotifyCustomerInformation", "CustomerInformation", "CostUpdated",
+		"SetMonitoringBase", "SetMonitoringLevel", "SetNetworkProfile",
+		"SetVariableMonitoring", "ClearVariableMonitoring", "PublishFirmware",
+		"PublishFirmwareStatusNotification", "UnpublishFirmware",
+		"Get15118EVCertificate", "GetCertificateStatus":
 		return Version201
-	case "StartTransaction", "StopTransaction", "RemoteStartTransaction", "RemoteStopTransaction", "MeterValues":
+	case "StartTransaction", "StopTransaction", "RemoteStartTransaction", "RemoteStopTransaction",
+		"GetConfiguration", "ChangeConfiguration", "GetDiagnostics",
+		"DiagnosticsStatusNotification", "ExtendedTriggerMessage", "SignedUpdateFirmware",
+		"SignedFirmwareStatusNotification":
 		return Version16
 	}
 	if len(payload) > 0 {
@@ -238,6 +413,9 @@ func DetectVersion(hint Version, action string, payload json.RawMessage) Version
 				return Version201
 			}
 			if _, ok := m["evseId"]; ok {
+				return Version201
+			}
+			if _, ok := m["connectorStatus"]; ok {
 				return Version201
 			}
 			if _, ok := m["idToken"]; ok {
@@ -298,6 +476,7 @@ func NormalizeCall(hint Version, msg *Message) (*NormalizedFrame, error) {
 			}
 		}
 	}
+	topLevelHasTS := nf.ChargerTimestamp != ""
 
 	switch msg.Action {
 	case "BootNotification":
@@ -352,9 +531,13 @@ func NormalizeCall(hint Version, msg *Message) (*NormalizedFrame, error) {
 		nf.TransactionID = extractIDString(payload["transactionId"], addQuirk)
 		nf.IDTag = unquoteString(payload["idTag"])
 		nf.StopReason = unquoteString(payload["reason"])
+		hasMeterStop := false
+		var meterStopWh int64
 		if v, ok := payload["meterStop"]; ok {
 			n, coerced, err := parseIntLenient(v)
 			if err == nil {
+				hasMeterStop = true
+				meterStopWh = n
 				nf.Metrics.HasEnergyRegister = true
 				nf.Metrics.EnergyRegisterWh = n
 				if coerced {
@@ -365,8 +548,12 @@ func NormalizeCall(hint Version, msg *Message) (*NormalizedFrame, error) {
 		if rawTD, ok := payload["transactionData"]; ok {
 			var mvList []meterValueRaw
 			if json.Unmarshal(rawTD, &mvList) == nil {
-				applyMeterValues(mvList, &nf.Metrics, nf, addQuirk)
+				applyMeterValues(mvList, &nf.Metrics, nf, topLevelHasTS, addQuirk)
 			}
+		}
+		if hasMeterStop {
+			nf.Metrics.HasEnergyRegister = true
+			nf.Metrics.EnergyRegisterWh = meterStopWh
 		}
 	case "MeterValues":
 		nf.EventType = "meter.updated"
@@ -376,7 +563,7 @@ func NormalizeCall(hint Version, msg *Message) (*NormalizedFrame, error) {
 		if rawMV, ok := payload["meterValue"]; ok {
 			var mvList []meterValueRaw
 			if json.Unmarshal(rawMV, &mvList) == nil {
-				applyMeterValues(mvList, &nf.Metrics, nf, addQuirk)
+				applyMeterValues(mvList, &nf.Metrics, nf, topLevelHasTS, addQuirk)
 			}
 		}
 	case "TransactionEvent":
@@ -422,7 +609,7 @@ func NormalizeCall(hint Version, msg *Message) (*NormalizedFrame, error) {
 		if rawMV, ok := payload["meterValue"]; ok {
 			var mvList []meterValueRaw
 			if json.Unmarshal(rawMV, &mvList) == nil {
-				applyMeterValues(mvList, &nf.Metrics, nf, addQuirk)
+				applyMeterValues(mvList, &nf.Metrics, nf, topLevelHasTS, addQuirk)
 			}
 		}
 	default:
@@ -450,11 +637,28 @@ type sampledValueRaw struct {
 	} `json:"unitOfMeasure"`
 }
 
-func applyMeterValues(mvList []meterValueRaw, m *Metrics, nf *NormalizedFrame, addQuirk func(string)) {
+func applyMeterValues(mvList []meterValueRaw, m *Metrics, nf *NormalizedFrame, topLevelHasTS bool, addQuirk func(string)) {
+	var bestTS time.Time
+	hasBestTS := false
+
+	var hasUnphasedPower, hasUnphasedCurrent, hasUnphasedVoltage, hasUnphasedFreq bool
+	var phasedPower map[string]int64
+	var phasedCurrent map[string]int64
+	var phasedVoltage map[string]int64
+	var phasedFreq map[string]int64
+
 	for _, mv := range mvList {
-		if mv.Timestamp != "" && nf.ChargerTimestamp == "" {
+		if mv.Timestamp != "" && !topLevelHasTS {
 			if normTS, repaired, err := RepairTimestamp(mv.Timestamp); err == nil {
-				nf.ChargerTimestamp = normTS
+				if parsedTS, perr := time.Parse(time.RFC3339, normTS); perr == nil {
+					if !hasBestTS || !parsedTS.Before(bestTS) {
+						bestTS = parsedTS
+						hasBestTS = true
+						nf.ChargerTimestamp = normTS
+					}
+				} else if nf.ChargerTimestamp == "" {
+					nf.ChargerTimestamp = normTS
+				}
 				if repaired {
 					addQuirk("repaired_non_iso_timestamp")
 				}
@@ -470,14 +674,19 @@ func applyMeterValues(mvList []meterValueRaw, m *Metrics, nf *NormalizedFrame, a
 			}
 
 			unit := strings.TrimSpace(sv.Unit)
-			if unit == "" && sv.UnitOfM != nil {
-				unit = strings.TrimSpace(sv.UnitOfM.Unit)
+			multiplier := 0
+			if sv.UnitOfM != nil {
+				if unit == "" {
+					unit = strings.TrimSpace(sv.UnitOfM.Unit)
+				}
+				multiplier = sv.UnitOfM.Multiplier
 			}
 			meas := strings.TrimSpace(sv.Measurand)
 			if meas == "" {
 				meas = "Energy.Active.Import.Register"
 				addQuirk("defaulted_missing_measurand")
 			}
+			phase := strings.TrimSpace(sv.Phase)
 
 			switch meas {
 			case "Energy.Active.Import.Register":
@@ -485,7 +694,7 @@ func applyMeterValues(mvList []meterValueRaw, m *Metrics, nf *NormalizedFrame, a
 					unit = "Wh"
 					addQuirk("defaulted_missing_unit")
 				}
-				if v, err := ConvertEnergyWh(valStr, unit); err == nil {
+				if v, err := ConvertEnergyWhWithMultiplier(valStr, unit, multiplier); err == nil {
 					m.HasEnergyRegister = true
 					m.EnergyRegisterWh = v
 				}
@@ -493,7 +702,7 @@ func applyMeterValues(mvList []meterValueRaw, m *Metrics, nf *NormalizedFrame, a
 				if unit == "" {
 					unit = "Wh"
 				}
-				if v, err := ConvertEnergyWh(valStr, unit); err == nil {
+				if v, err := ConvertEnergyWhWithMultiplier(valStr, unit, multiplier); err == nil {
 					m.HasSessionEnergy = true
 					m.SessionEnergyWh = v
 				}
@@ -502,34 +711,66 @@ func applyMeterValues(mvList []meterValueRaw, m *Metrics, nf *NormalizedFrame, a
 					unit = "W"
 					addQuirk("defaulted_missing_unit")
 				}
-				if v, err := ConvertPowerMilliwatts(valStr, unit); err == nil {
-					m.HasPowerActive = true
-					m.PowerActiveImportMw = v
-					m.PowerKW = FormatScaled(v/1000, 3)
+				if v, err := ConvertPowerMilliwattsWithMultiplier(valStr, unit, multiplier); err == nil {
+					if phase == "" {
+						hasUnphasedPower = true
+						m.HasPowerActive = true
+						m.PowerActiveImportMw = v
+						m.PowerKW = FormatScaled(divRoundHalfUp(v, 1000), 3)
+					} else if !hasUnphasedPower {
+						if phasedPower == nil {
+							phasedPower = make(map[string]int64)
+						}
+						phasedPower[phase] = v
+					}
 				}
 			case "Current.Import":
 				if unit == "" {
 					unit = "A"
 				}
-				if v, err := ConvertCurrentMilliamps(valStr, unit); err == nil {
-					m.HasCurrentImport = true
-					m.CurrentImportMa = v
+				if v, err := ConvertCurrentMilliampsWithMultiplier(valStr, unit, multiplier); err == nil {
+					if phase == "" {
+						hasUnphasedCurrent = true
+						m.HasCurrentImport = true
+						m.CurrentImportMa = v
+					} else if !hasUnphasedCurrent {
+						if phasedCurrent == nil {
+							phasedCurrent = make(map[string]int64)
+						}
+						phasedCurrent[phase] = v
+					}
 				}
 			case "Voltage":
 				if unit == "" {
 					unit = "V"
 				}
-				if v, err := ConvertVoltageMillivolts(valStr, unit); err == nil {
-					m.HasVoltage = true
-					m.VoltageMv = v
+				if v, err := ConvertVoltageMillivoltsWithMultiplier(valStr, unit, multiplier); err == nil {
+					if phase == "" {
+						hasUnphasedVoltage = true
+						m.HasVoltage = true
+						m.VoltageMv = v
+					} else if !hasUnphasedVoltage {
+						if phasedVoltage == nil {
+							phasedVoltage = make(map[string]int64)
+						}
+						phasedVoltage[phase] = v
+					}
 				}
 			case "Frequency":
 				if unit == "" {
 					unit = "Hz"
 				}
-				if v, err := ConvertFrequencyMillihertz(valStr, unit); err == nil {
-					m.HasFrequency = true
-					m.FrequencyMhz = v
+				if v, err := ConvertFrequencyMillihertzWithMultiplier(valStr, unit, multiplier); err == nil {
+					if phase == "" {
+						hasUnphasedFreq = true
+						m.HasFrequency = true
+						m.FrequencyMhz = v
+					} else if !hasUnphasedFreq {
+						if phasedFreq == nil {
+							phasedFreq = make(map[string]int64)
+						}
+						phasedFreq[phase] = v
+					}
 				}
 			case "SoC":
 				if unit == "" {
@@ -551,6 +792,56 @@ func applyMeterValues(mvList []meterValueRaw, m *Metrics, nf *NormalizedFrame, a
 			}
 		}
 	}
+
+	if !hasUnphasedPower && len(phasedPower) > 0 {
+		var sum int64
+		for _, v := range phasedPower {
+			sum += v
+		}
+		m.HasPowerActive = true
+		m.PowerActiveImportMw = sum
+		m.PowerKW = FormatScaled(divRoundHalfUp(sum, 1000), 3)
+	}
+	if !hasUnphasedCurrent && len(phasedCurrent) > 0 {
+		m.HasCurrentImport = true
+		m.CurrentImportMa = maxMapVal(phasedCurrent)
+	}
+	if !hasUnphasedVoltage && len(phasedVoltage) > 0 {
+		m.HasVoltage = true
+		m.VoltageMv = maxMapVal(phasedVoltage)
+	}
+	if !hasUnphasedFreq && len(phasedFreq) > 0 {
+		m.HasFrequency = true
+		m.FrequencyMhz = maxMapVal(phasedFreq)
+	}
+}
+
+func maxMapVal(m map[string]int64) int64 {
+	first := true
+	var best int64
+	for _, v := range m {
+		if first || v > best {
+			best = v
+			first = false
+		}
+	}
+	return best
+}
+
+func divRoundHalfUp(v, d int64) int64 {
+	q := v / d
+	r := v % d
+	if r < 0 {
+		r = -r
+	}
+	if r*2 >= d {
+		if v >= 0 {
+			q++
+		} else {
+			q--
+		}
+	}
+	return q
 }
 
 func rawScalarToString(raw json.RawMessage) (val string, wasString bool, ok bool) {
@@ -667,68 +958,118 @@ func RepairTimestamp(raw string) (normalized string, repaired bool, err error) {
 	return "", false, fmt.Errorf("unrecognized timestamp %q", raw)
 }
 
+func clampMultiplier(m int) int {
+	if m < -9 {
+		return -9
+	}
+	if m > 9 {
+		return 9
+	}
+	return m
+}
+
 // ConvertEnergyWh converts an exact decimal string in Wh, kWh, or MWh to int64 Wh.
 func ConvertEnergyWh(valStr, unit string) (int64, error) {
+	return ConvertEnergyWhWithMultiplier(valStr, unit, 0)
+}
+
+// ConvertEnergyWhWithMultiplier converts an exact decimal string in Wh, kWh, or MWh
+// scaled by 10^multiplier (clamped to [-9, 9]) to int64 Wh.
+func ConvertEnergyWhWithMultiplier(valStr, unit string, multiplier int) (int64, error) {
+	var base int
 	switch strings.ToLower(strings.TrimSpace(unit)) {
 	case "", "wh":
-		return ParseDecimalScaled(valStr, 0)
+		base = 0
 	case "kwh":
-		return ParseDecimalScaled(valStr, 3)
+		base = 3
 	case "mwh":
-		return ParseDecimalScaled(valStr, 6)
+		base = 6
 	default:
 		return 0, fmt.Errorf("unsupported energy unit %q", unit)
 	}
+	return parseDecimalWithScale(valStr, base+clampMultiplier(multiplier))
 }
 
 // ConvertPowerMilliwatts converts W, kW, or mW to int64 milliwatts.
 func ConvertPowerMilliwatts(valStr, unit string) (int64, error) {
+	return ConvertPowerMilliwattsWithMultiplier(valStr, unit, 0)
+}
+
+// ConvertPowerMilliwattsWithMultiplier converts W, kW, or mW scaled by 10^multiplier
+// (clamped to [-9, 9]) to int64 milliwatts.
+func ConvertPowerMilliwattsWithMultiplier(valStr, unit string, multiplier int) (int64, error) {
+	var base int
 	switch strings.ToLower(strings.TrimSpace(unit)) {
 	case "", "w":
-		return ParseDecimalScaled(valStr, 3)
+		base = 3
 	case "kw":
-		return ParseDecimalScaled(valStr, 6)
+		base = 6
 	case "mw":
-		return ParseDecimalScaled(valStr, 0)
+		base = 0
 	default:
 		return 0, fmt.Errorf("unsupported power unit %q", unit)
 	}
+	return parseDecimalWithScale(valStr, base+clampMultiplier(multiplier))
 }
 
 // ConvertCurrentMilliamps converts A or mA to int64 milliamps.
 func ConvertCurrentMilliamps(valStr, unit string) (int64, error) {
+	return ConvertCurrentMilliampsWithMultiplier(valStr, unit, 0)
+}
+
+// ConvertCurrentMilliampsWithMultiplier converts A or mA scaled by 10^multiplier
+// (clamped to [-9, 9]) to int64 milliamps.
+func ConvertCurrentMilliampsWithMultiplier(valStr, unit string, multiplier int) (int64, error) {
+	var base int
 	switch strings.ToLower(strings.TrimSpace(unit)) {
 	case "", "a":
-		return ParseDecimalScaled(valStr, 3)
+		base = 3
 	case "ma":
-		return ParseDecimalScaled(valStr, 0)
+		base = 0
 	default:
 		return 0, fmt.Errorf("unsupported current unit %q", unit)
 	}
+	return parseDecimalWithScale(valStr, base+clampMultiplier(multiplier))
 }
 
 // ConvertVoltageMillivolts converts V or mV to int64 millivolts.
 func ConvertVoltageMillivolts(valStr, unit string) (int64, error) {
+	return ConvertVoltageMillivoltsWithMultiplier(valStr, unit, 0)
+}
+
+// ConvertVoltageMillivoltsWithMultiplier converts V or mV scaled by 10^multiplier
+// (clamped to [-9, 9]) to int64 millivolts.
+func ConvertVoltageMillivoltsWithMultiplier(valStr, unit string, multiplier int) (int64, error) {
+	var base int
 	switch strings.ToLower(strings.TrimSpace(unit)) {
 	case "", "v":
-		return ParseDecimalScaled(valStr, 3)
+		base = 3
 	case "mv":
-		return ParseDecimalScaled(valStr, 0)
+		base = 0
 	default:
 		return 0, fmt.Errorf("unsupported voltage unit %q", unit)
 	}
+	return parseDecimalWithScale(valStr, base+clampMultiplier(multiplier))
 }
 
 // ConvertFrequencyMillihertz converts Hz or kHz to int64 millihertz.
 func ConvertFrequencyMillihertz(valStr, unit string) (int64, error) {
+	return ConvertFrequencyMillihertzWithMultiplier(valStr, unit, 0)
+}
+
+// ConvertFrequencyMillihertzWithMultiplier converts Hz or kHz scaled by 10^multiplier
+// (clamped to [-9, 9]) to int64 millihertz.
+func ConvertFrequencyMillihertzWithMultiplier(valStr, unit string, multiplier int) (int64, error) {
+	var base int
 	switch strings.ToLower(strings.TrimSpace(unit)) {
 	case "", "hz":
-		return ParseDecimalScaled(valStr, 3)
+		base = 3
 	case "khz":
-		return ParseDecimalScaled(valStr, 6)
+		base = 6
 	default:
 		return 0, fmt.Errorf("unsupported frequency unit %q", unit)
 	}
+	return parseDecimalWithScale(valStr, base+clampMultiplier(multiplier))
 }
 
 // ConvertSoCBasisPoints converts percentage (%) to basis points (0..10000).
@@ -794,17 +1135,11 @@ func FormatScaled(val int64, decimals int) string {
 	return sign + digits[:split] + "." + digits[split:]
 }
 
-// ParseDecimalScaled parses a base-10 string like "11.040" into integer units * 10^decimals
-// without IEEE-754 floating-point math.
-func ParseDecimalScaled(s string, decimals int) (int64, error) {
+func splitAndValidateDecimal(s string) (neg bool, wholeStr, fracStr string, err error) {
 	s = strings.TrimSpace(s)
 	if s == "" {
-		return 0, errors.New("empty decimal value")
+		return false, "", "", errors.New("empty decimal value")
 	}
-	if decimals < 0 || decimals > 12 {
-		return 0, fmt.Errorf("unsupported scale %d", decimals)
-	}
-	neg := false
 	switch s[0] {
 	case '-':
 		neg = true
@@ -813,25 +1148,80 @@ func ParseDecimalScaled(s string, decimals int) (int64, error) {
 		s = s[1:]
 	}
 	if s == "" {
-		return 0, errors.New("empty decimal digits")
+		return false, "", "", errors.New("empty decimal digits")
 	}
-
-	wholeStr, fracStr, hasDot := strings.Cut(s, ".")
+	var hasDot bool
+	wholeStr, fracStr, hasDot = strings.Cut(s, ".")
 	if hasDot && strings.ContainsRune(fracStr, '.') {
-		return 0, errors.New("multiple decimal points")
+		return false, "", "", errors.New("multiple decimal points")
 	}
 	if wholeStr == "" && fracStr == "" {
-		return 0, errors.New("missing digits")
+		return false, "", "", errors.New("missing digits")
 	}
 	for i := 0; i < len(wholeStr); i++ {
 		if wholeStr[i] < '0' || wholeStr[i] > '9' {
-			return 0, fmt.Errorf("invalid digit %q", wholeStr[i])
+			return false, "", "", fmt.Errorf("invalid digit %q", wholeStr[i])
 		}
 	}
 	for i := 0; i < len(fracStr); i++ {
 		if fracStr[i] < '0' || fracStr[i] > '9' {
-			return 0, fmt.Errorf("invalid fractional digit %q", fracStr[i])
+			return false, "", "", fmt.Errorf("invalid fractional digit %q", fracStr[i])
 		}
+	}
+	return neg, wholeStr, fracStr, nil
+}
+
+func parseDecimalWithScale(s string, decimals int) (int64, error) {
+	if decimals >= 0 {
+		return ParseDecimalScaled(s, decimals)
+	}
+	neg, wholeStr, fracStr, err := splitAndValidateDecimal(s)
+	if err != nil {
+		return 0, err
+	}
+	shift := -decimals
+	var shiftedWhole, shiftedFrac string
+	if len(wholeStr) <= shift {
+		shiftedWhole = "0"
+		shiftedFrac = strings.Repeat("0", shift-len(wholeStr)) + wholeStr + fracStr
+	} else {
+		split := len(wholeStr) - shift
+		shiftedWhole = wholeStr[:split]
+		shiftedFrac = wholeStr[split:] + fracStr
+	}
+	roundUp := len(shiftedFrac) > 0 && shiftedFrac[0] >= '5'
+	var total uint64
+	if shiftedWhole != "" {
+		w, err := strconv.ParseUint(shiftedWhole, 10, 64)
+		if err != nil {
+			return 0, fmt.Errorf("integer overflow: %w", err)
+		}
+		total = w
+	}
+	if roundUp {
+		if total == ^uint64(0) {
+			return 0, errors.New("int64 overflow")
+		}
+		total++
+	}
+	if total > uint64(1<<63-1) {
+		return 0, errors.New("int64 overflow")
+	}
+	if neg {
+		return -int64(total), nil
+	}
+	return int64(total), nil
+}
+
+// ParseDecimalScaled parses a base-10 string like "11.040" into integer units * 10^decimals
+// without IEEE-754 floating-point math.
+func ParseDecimalScaled(s string, decimals int) (int64, error) {
+	if decimals < 0 || decimals > 18 {
+		return 0, fmt.Errorf("unsupported scale %d", decimals)
+	}
+	neg, wholeStr, fracStr, err := splitAndValidateDecimal(s)
+	if err != nil {
+		return 0, err
 	}
 
 	var whole uint64
@@ -866,14 +1256,15 @@ func ParseDecimalScaled(s string, decimals int) (int64, error) {
 	for i := 0; i < decimals; i++ {
 		scale *= 10
 	}
-	if whole > (uint64(1<<62) / scale) {
+	maxInt := uint64(1<<63 - 1)
+	if whole > maxInt/scale {
 		return 0, errors.New("scaled value overflow")
 	}
 	total := whole*scale + frac
 	if roundUp {
 		total++
 	}
-	if total > uint64(1<<63-1) {
+	if total > maxInt {
 		return 0, errors.New("int64 overflow")
 	}
 	if neg {

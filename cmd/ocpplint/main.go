@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -25,14 +26,14 @@ import (
 )
 
 var (
-	version = "0.1.0"
+	version = "0.1.3"
 	commit  = "dev"
 )
 
 const defaultAPIBase = "https://api.ocpphook.dev"
 
 func main() {
-	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr, http.DefaultClient))
+	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr, &http.Client{Timeout: 30 * time.Second}))
 }
 
 func run(args []string, stdin io.Reader, stdout, stderr io.Writer, client *http.Client) int {
@@ -76,7 +77,7 @@ Usage:
   ocpplint sim --target wss://ws.ocpphook.dev/tenant/CP-01 --proto ocpp2.0.1 --cp-id CP-01 --password <sec> --flow boot,plug,auth:TAG01,charge:32A:15m,unplug
   ocpplint check [--proto auto|1.6|2.0.1] [--json] <trace.jsonl|frame>
   ocpplint explain [--json] <BootNotification|FormationViolation|GroundFailure|Wallbox|...>
-  ocpplint redact [-o safe_trace.jsonl] <trace.jsonl|frame>
+  ocpplint redact [-o safe_trace.jsonl] [--salt <salt>] [--json] <trace.jsonl|frame>
   ocpplint normalize [--api] [--proto auto|1.6|2.0.1] <frame|trace.jsonl>   ($OCPPHOOK_API_KEY)
   ocpplint mcp                                                               JSON-RPC 2.0 stdio MCP server
   ocpplint --version`)
@@ -171,6 +172,8 @@ func cmdRedact(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("redact", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	outPath := fs.String("o", "", "output file")
+	saltFlag := fs.String("salt", "", "optional redaction salt (random per invocation if omitted)")
+	jsonOut := fs.Bool("json", false, "output JSON")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -179,8 +182,19 @@ func cmdRedact(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "read error: %v\n", err)
 		return 2
 	}
-	redacted := redact.RedactTrace(raw)
+	var redacted []byte
+	if *saltFlag != "" {
+		redacted = redact.RedactTraceWithSalt(raw, *saltFlag)
+	} else {
+		redacted = redact.RedactTrace(raw)
+	}
 	if *outPath == "" || *outPath == "-" {
+		if *jsonOut {
+			enc := json.NewEncoder(stdout)
+			enc.SetIndent("", "  ")
+			_ = enc.Encode(map[string]any{"redacted": string(redacted)})
+			return 0
+		}
 		_, _ = stdout.Write(redacted)
 		if len(redacted) > 0 && redacted[len(redacted)-1] != '\n' {
 			_, _ = stdout.Write([]byte{'\n'})
@@ -190,6 +204,11 @@ func cmdRedact(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if err := os.WriteFile(*outPath, redacted, 0o644); err != nil {
 		fmt.Fprintf(stderr, "write error: %v\n", err)
 		return 2
+	}
+	if *jsonOut {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(map[string]any{"output": *outPath, "redacted": string(redacted)})
 	}
 	return 0
 }
@@ -208,13 +227,18 @@ func cmdNormalize(args []string, stdin io.Reader, stdout, stderr io.Writer, clie
 		fmt.Fprintf(stderr, "read error: %v\n", err)
 		return 2
 	}
+	hint := parseProtoHint(*protoFlag)
 	if !*useAPI {
+		trimmed := bytes.TrimSpace(raw)
+		if bytes.Contains(trimmed, []byte("\n")) {
+			return normalizeJSONL(trimmed, hint, stdout, stderr)
+		}
 		msg, err := rpc.ParseMessage(raw)
 		if err != nil {
 			fmt.Fprintf(stderr, "parse error: %v\n", err)
 			return 1
 		}
-		nf, err := rpc.NormalizeCall(parseProtoHint(*protoFlag), msg)
+		nf, err := rpc.NormalizeCall(hint, msg)
 		if err != nil {
 			fmt.Fprintf(stderr, "normalize error: %v\n", err)
 			return 1
@@ -229,7 +253,7 @@ func cmdNormalize(args []string, stdin io.Reader, stdout, stderr io.Writer, clie
 		fmt.Fprintln(stderr, "missing $OCPPHOOK_API_KEY for --api")
 		return 3
 	}
-	endpoint := strings.TrimRight(*apiBase, "/") + "/v1/normalize?proto=" + *protoFlag
+	endpoint := strings.TrimRight(*apiBase, "/") + "/v1/normalize?proto=" + url.QueryEscape(*protoFlag)
 	req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(raw))
 	if err != nil {
 		fmt.Fprintf(stderr, "request error: %v\n", err)
@@ -253,6 +277,48 @@ func cmdNormalize(args []string, stdin io.Reader, stdout, stderr io.Writer, clie
 		return 1
 	}
 	_, _ = stdout.Write(append(bytes.TrimSpace(body), '\n'))
+	return 0
+}
+
+func normalizeJSONL(input []byte, hint rpc.Version, stdout, stderr io.Writer) int {
+	scanner := bufio.NewScanner(bytes.NewReader(input))
+	scanner.Buffer(make([]byte, 0, 64*1024), 4<<20)
+	enc := json.NewEncoder(stdout)
+	lineNo := 0
+	for scanner.Scan() {
+		lineNo++
+		line := bytes.TrimSpace(scanner.Bytes())
+		if len(line) == 0 || bytes.HasPrefix(line, []byte("#")) || bytes.HasPrefix(line, []byte("//")) {
+			continue
+		}
+		frameBytes := line
+		if line[0] == '{' {
+			var env state.TraceEntry
+			if err := json.Unmarshal(line, &env); err != nil || len(env.Frame) == 0 {
+				fmt.Fprintf(stderr, "line %d: parse error: expected OCPP-J frame or {frame} envelope\n", lineNo)
+				return 1
+			}
+			frameBytes = env.Frame
+		}
+		msg, err := rpc.ParseMessage(frameBytes)
+		if err != nil {
+			fmt.Fprintf(stderr, "line %d: parse error: %v\n", lineNo, err)
+			return 1
+		}
+		if msg.TypeID != rpc.MessageTypeCall {
+			continue
+		}
+		nf, err := rpc.NormalizeCall(hint, msg)
+		if err != nil {
+			fmt.Fprintf(stderr, "line %d: normalize error: %v\n", lineNo, err)
+			return 1
+		}
+		_ = enc.Encode(nf)
+	}
+	if err := scanner.Err(); err != nil {
+		fmt.Fprintf(stderr, "read error: %v\n", err)
+		return 2
+	}
 	return 0
 }
 
@@ -414,7 +480,11 @@ func cmdSim(args []string, stdout, stderr io.Writer) int {
 		case step == "heartbeat":
 			_, err = callCSMS("Heartbeat", map[string]any{})
 		case step == "plug":
-			err = sendStatus(callCSMS, ver, st.evseID, "Preparing", "NoError")
+			plugStatus := "Preparing"
+			if ver == rpc.Version201 {
+				plugStatus = "Occupied"
+			}
+			err = sendStatus(callCSMS, ver, st.evseID, plugStatus, "NoError")
 		case strings.HasPrefix(step, "auth:"):
 			tag := strings.TrimPrefix(step, "auth:")
 			if ver == rpc.Version201 {
@@ -432,13 +502,14 @@ func cmdSim(args []string, stdout, stderr io.Writer) int {
 						"idToken":       map[string]any{"idToken": tag, "type": "ISO14443"},
 						"transactionInfo": map[string]any{
 							"transactionId": st.activeTxID,
+							"chargingState": "Charging",
 						},
 						"meterValue": []map[string]any{{
 							"timestamp": time.Now().UTC().Format(time.RFC3339),
 							"sampledValue": []map[string]any{{
-								"value":     st.registerWh,
-								"measurand": "Energy.Active.Import.Register",
-								"unit":      "Wh",
+								"value":         st.registerWh,
+								"measurand":     "Energy.Active.Import.Register",
+								"unitOfMeasure": map[string]any{"unit": "Wh"},
 							}},
 						}},
 					})
@@ -504,14 +575,15 @@ func cmdSim(args []string, stdout, stderr io.Writer) int {
 					"evse":          map[string]any{"id": st.evseID, "connectorId": 1},
 					"transactionInfo": map[string]any{
 						"transactionId": st.activeTxID,
+						"chargingState": "Charging",
 					},
 					"meterValue": []map[string]any{{
 						"timestamp": time.Now().UTC().Format(time.RFC3339),
 						"sampledValue": []map[string]any{
-							{"value": st.registerWh, "measurand": "Energy.Active.Import.Register", "unit": "Wh"},
-							{"value": powerW, "measurand": "Power.Active.Import", "unit": "W"},
-							{"value": amps, "measurand": "Current.Import", "unit": "A"},
-							{"value": 240, "measurand": "Voltage", "unit": "V"},
+							{"value": st.registerWh, "measurand": "Energy.Active.Import.Register", "unitOfMeasure": map[string]any{"unit": "Wh"}},
+							{"value": powerW, "measurand": "Power.Active.Import", "unitOfMeasure": map[string]any{"unit": "W"}},
+							{"value": amps, "measurand": "Current.Import", "unitOfMeasure": map[string]any{"unit": "A"}},
+							{"value": 240, "measurand": "Voltage", "unitOfMeasure": map[string]any{"unit": "V"}},
 						},
 					}},
 				})
@@ -527,14 +599,15 @@ func cmdSim(args []string, stdout, stderr io.Writer) int {
 					"evse":          map[string]any{"id": st.evseID, "connectorId": 1},
 					"transactionInfo": map[string]any{
 						"transactionId": st.activeTxID,
+						"chargingState": "Idle",
 						"stoppedReason": "EVDisconnected",
 					},
 					"meterValue": []map[string]any{{
 						"timestamp": time.Now().UTC().Format(time.RFC3339),
 						"sampledValue": []map[string]any{{
-							"value":     st.registerWh,
-							"measurand": "Energy.Active.Import.Register",
-							"unit":      "Wh",
+							"value":         st.registerWh,
+							"measurand":     "Energy.Active.Import.Register",
+							"unitOfMeasure": map[string]any{"unit": "Wh"},
 						}},
 					}},
 				})
@@ -582,13 +655,14 @@ func cmdSim(args []string, stdout, stderr io.Writer) int {
 					"evse":          map[string]any{"id": st.evseID, "connectorId": 1},
 					"transactionInfo": map[string]any{
 						"transactionId": st.activeTxID,
+						"chargingState": "Charging",
 					},
 					"meterValue": []map[string]any{{
 						"timestamp": ts,
 						"sampledValue": []map[string]any{{
-							"value":     st.registerWh,
-							"measurand": "Energy.Active.Import.Register",
-							"unit":      "Wh",
+							"value":         st.registerWh,
+							"measurand":     "Energy.Active.Import.Register",
+							"unitOfMeasure": map[string]any{"unit": "Wh"},
 						}},
 					}},
 				}); err != nil {
@@ -745,6 +819,12 @@ func cmdMCP(stdin io.Reader, stdout, _ io.Writer) int {
 		if len(line) == 0 {
 			continue
 		}
+		var rawMap map[string]json.RawMessage
+		if err := json.Unmarshal(line, &rawMap); err != nil {
+			_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": nil, "error": map[string]any{"code": -32700, "message": "parse error"}})
+			continue
+		}
+		_, hasID := rawMap["id"]
 		var req struct {
 			JSONRPC string          `json:"jsonrpc"`
 			ID      any             `json:"id"`
@@ -755,11 +835,13 @@ func cmdMCP(stdin io.Reader, stdout, _ io.Writer) int {
 			_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": nil, "error": map[string]any{"code": -32700, "message": "parse error"}})
 			continue
 		}
-		if req.ID == nil && strings.HasPrefix(req.Method, "notifications/") {
+		if !hasID {
 			continue
 		}
 		resp := map[string]any{"jsonrpc": "2.0", "id": req.ID}
 		switch req.Method {
+		case "ping":
+			resp["result"] = map[string]any{}
 		case "initialize":
 			resp["result"] = map[string]any{
 				"protocolVersion": "2024-11-05",

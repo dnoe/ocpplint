@@ -1,15 +1,19 @@
 package ws
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -277,5 +281,207 @@ func TestWriteFrameSetsWriteDeadline(t *testing.T) {
 	}
 	if !dc.writeDeadlines[len(dc.writeDeadlines)-1].IsZero() {
 		t.Fatal("expected write deadline cleared after frame write")
+	}
+}
+
+func maskedRawClientFrame(fin bool, op byte, payload []byte, extMode int) []byte {
+	var b bytes.Buffer
+	b0 := op & 0x0F
+	if fin {
+		b0 |= 0x80
+	}
+	b.WriteByte(b0)
+	maskBit := byte(0x80)
+	switch extMode {
+	case 126:
+		b.WriteByte(maskBit | 126)
+		var ext [2]byte
+		binary.BigEndian.PutUint16(ext[:], uint16(len(payload)))
+		b.Write(ext[:])
+	case 127:
+		b.WriteByte(maskBit | 127)
+		var ext [8]byte
+		binary.BigEndian.PutUint64(ext[:], uint64(len(payload)))
+		b.Write(ext[:])
+	default:
+		b.WriteByte(maskBit | byte(len(payload)))
+	}
+	mask := [4]byte{0x12, 0x34, 0x56, 0x78}
+	b.Write(mask[:])
+	for i, p := range payload {
+		b.WriteByte(p ^ mask[i&3])
+	}
+	return b.Bytes()
+}
+
+func readServerCloseCode(t *testing.T, rawConn net.Conn) uint16 {
+	t.Helper()
+	_ = rawConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	c := &Conn{conn: rawConn, br: bufio.NewReader(rawConn), isServer: false, maxFrame: DefaultMaxFrameBytes}
+	_, _, err := c.ReadMessage()
+	var ce *CloseError
+	if !errors.As(err, &ce) {
+		t.Fatalf("expected CloseError from server, got %v", err)
+	}
+	return ce.Code
+}
+
+func TestWSRejectsBinaryFramesAndInvalidUTF8AndBadCloseCode(t *testing.T) {
+	runRawServerCheck := func(t *testing.T, useReadText bool, wire []byte, wantClose uint16) {
+		t.Helper()
+		srvDone := make(chan error, 1)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			c, err := Upgrade(w, r, []string{"ocpp1.6"})
+			if err != nil {
+				srvDone <- err
+				return
+			}
+			defer c.Close()
+			if useReadText {
+				_, err = c.ReadText()
+			} else {
+				_, _, err = c.ReadMessage()
+			}
+			srvDone <- err
+		}))
+		defer srv.Close()
+
+		addr := strings.TrimPrefix(srv.URL, "http://")
+		rawConn, err := net.DialTimeout("tcp", addr, 2*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rawConn.Close()
+
+		req := "GET / HTTP/1.1\r\nHost: " + addr + "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: ocpp1.6\r\n\r\n"
+		if _, err := io.WriteString(rawConn, req); err != nil {
+			t.Fatal(err)
+		}
+		br := bufio.NewReader(rawConn)
+		resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodGet})
+		if err != nil || resp.StatusCode != 101 {
+			t.Fatalf("handshake failed: resp=%v err=%v", resp, err)
+		}
+		if _, err := rawConn.Write(wire); err != nil {
+			t.Fatal(err)
+		}
+
+		c := &Conn{conn: rawConn, br: br, isServer: false, maxFrame: DefaultMaxFrameBytes}
+		_, _, rerr := c.ReadMessage()
+		var ce *CloseError
+		if !errors.As(rerr, &ce) || ce.Code != wantClose {
+			t.Fatalf("client saw %v, want CloseError %d", rerr, wantClose)
+		}
+		serr := <-srvDone
+		if !errors.Is(serr, ErrProtocolViolation) {
+			t.Fatalf("server returned %v, want ErrProtocolViolation", serr)
+		}
+	}
+
+	t.Run("binary_frame_1003", func(t *testing.T) {
+		runRawServerCheck(t, true, maskedRawClientFrame(true, OpBinary, []byte{0x01, 0x02}, 0), CloseUnsupportedData)
+	})
+	t.Run("invalid_utf8_text_1007", func(t *testing.T) {
+		runRawServerCheck(t, true, maskedRawClientFrame(true, OpText, []byte{0xff, 0xfe}, 0), CloseInvalidPayload)
+	})
+	t.Run("invalid_utf8_fragmented_text_1007", func(t *testing.T) {
+		var buf bytes.Buffer
+		buf.Write(maskedRawClientFrame(false, OpText, []byte("ok"), 0))
+		buf.Write(maskedRawClientFrame(true, OpContinuation, []byte{0xff}, 0))
+		runRawServerCheck(t, true, buf.Bytes(), CloseInvalidPayload)
+	})
+	t.Run("invalid_utf8_close_reason_1007", func(t *testing.T) {
+		p := []byte{0x03, 0xe8, 0xff, 0xfe} // 1000 + invalid UTF-8
+		runRawServerCheck(t, false, maskedRawClientFrame(true, OpClose, p, 0), CloseInvalidPayload)
+	})
+	for _, badCode := range []uint16{999, 1004, 1005, 1006, 1015, 2000, 5000} {
+		t.Run("bad_close_code", func(t *testing.T) {
+			var p [2]byte
+			binary.BigEndian.PutUint16(p[:], badCode)
+			runRawServerCheck(t, false, maskedRawClientFrame(true, OpClose, p[:], 0), CloseProtocolError)
+		})
+	}
+	t.Run("non_minimal_126_length_1002", func(t *testing.T) {
+		runRawServerCheck(t, true, maskedRawClientFrame(true, OpText, []byte("hello"), 126), CloseProtocolError)
+	})
+	t.Run("non_minimal_127_length_1002", func(t *testing.T) {
+		runRawServerCheck(t, true, maskedRawClientFrame(true, OpText, bytes.Repeat([]byte("a"), 200), 127), CloseProtocolError)
+	})
+}
+
+func TestNegotiateSubprotocolCanonicalAndDialValidation(t *testing.T) {
+	if got := NegotiateSubprotocol([]string{"OCPP2.0.1"}, []string{"ocpp2.0.1", "ocpp1.6"}); got != "ocpp2.0.1" {
+		t.Fatalf("NegotiateSubprotocol canonical casing = %q, want ocpp2.0.1", got)
+	}
+
+	// Server ignores requested subprotocol and returns none -> Dial must reject.
+	srvNoProto := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := Upgrade(w, r, []string{"ocpp1.6"})
+		if err == nil {
+			_ = c.Close()
+		}
+	}))
+	defer srvNoProto.Close()
+
+	_, err := Dial(context.Background(), "ws"+strings.TrimPrefix(srvNoProto.URL, "http"), DialOptions{
+		Subprotocols: []string{"ocpp2.0.1"},
+	})
+	if !errors.Is(err, ErrBadHandshake) {
+		t.Fatalf("expected ErrBadHandshake on missing/mismatched subprotocol, got %v", err)
+	}
+}
+
+func TestFrameRateCheckerCoversPingAndTruncatedHeaderNoOOM(t *testing.T) {
+	var count atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := Upgrade(w, r, []string{"ocpp1.6"})
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		c.SetFrameRateChecker(func() bool {
+			return count.Add(1) <= 2
+		})
+		_, _ = c.ReadText()
+	}))
+	defer srv.Close()
+
+	c, err := Dial(context.Background(), "ws"+strings.TrimPrefix(srv.URL, "http"), DialOptions{Subprotocols: []string{"ocpp1.6"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	for i := 0; i < 4; i++ {
+		_ = c.WritePing([]byte("p"))
+	}
+	_, _, rerr := c.ReadMessage()
+	var ce *CloseError
+	if !errors.As(rerr, &ce) || ce.Code != ClosePolicyViolation {
+		t.Fatalf("expected ClosePolicyViolation (1008) on Ping flood, got %v", rerr)
+	}
+
+	// Truncated 256 KiB frame header must fail with ErrUnexpectedEOF without pre-allocating 256 KiB.
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+	go func() {
+		// FIN+OpText, masked, len=127, extended len=262144, mask=0, 0 payload bytes, then EOF.
+		var hdr [14]byte
+		hdr[0] = 0x81
+		hdr[1] = 0x80 | 127
+		binary.BigEndian.PutUint64(hdr[2:10], DefaultMaxFrameBytes)
+		_, _ = c2.Write(hdr[:])
+		_ = c2.Close()
+	}()
+	sc := &Conn{conn: c1, br: bufio.NewReader(c1), isServer: true, maxFrame: DefaultMaxFrameBytes}
+	allocs := testing.AllocsPerRun(1, func() {
+		_, _, _, _, err = sc.readFrame()
+	})
+	if err == nil {
+		t.Fatal("expected readFrame error on truncated 256 KiB frame")
+	}
+	if allocs > 5 {
+		t.Fatalf("unexpected allocations on truncated 256 KiB header: %v", allocs)
 	}
 }

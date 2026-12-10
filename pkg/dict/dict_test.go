@@ -23,10 +23,18 @@ func TestDictionaryCoverageAndExplain(t *testing.T) {
 		}
 	}
 
-	for _, q := range []string{"BootNotification", "FormationViolation", "GroundFailure", "Energy.Active.Import.Register", "Wallbox", "ABB", "Autel", "Kempower", "Alpitronic", "Schneider"} {
+	for _, q := range []string{
+		"BootNotification", "FormationViolation", "OccurenceConstraintViolation",
+		"RpcFrameworkError", "MessageTypeNotSupported", "ReserveNow", "GetBaseReport",
+		"SetDisplayMessage", "SignedUpdateFirmware", "GroundFailure",
+		"Energy.Active.Import.Register", "Wallbox", "ABB", "Autel", "Kempower", "Alpitronic", "Schneider",
+	} {
 		matches := Explain(q)
 		if len(matches) == 0 {
 			t.Fatalf("Explain(%q) returned 0 matches", q)
 		}
+	}
+	if len(AllActions()) < 70 {
+		t.Fatalf("expected >= 70 OCPP 1.6/SP2/2.0.1 actions, got %d", len(AllActions()))
 	}
 }

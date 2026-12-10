@@ -21,6 +21,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -40,6 +41,7 @@ const (
 	CloseGoingAway       uint16 = 1001
 	CloseProtocolError   uint16 = 1002
 	CloseUnsupportedData uint16 = 1003
+	CloseInvalidPayload  uint16 = 1007
 	ClosePolicyViolation uint16 = 1008
 	CloseMessageTooBig   uint16 = 1009
 
@@ -91,9 +93,10 @@ type Conn struct {
 	writeMu sync.Mutex
 	closed  atomic.Bool
 
-	cbMu   sync.RWMutex
-	onPing func([]byte)
-	onPong func([]byte)
+	cbMu           sync.RWMutex
+	onPing         func([]byte)
+	onPong         func([]byte)
+	frameRateCheck func() bool
 }
 
 // DialOptions configures a WebSocket client connection.
@@ -134,8 +137,9 @@ func NegotiateSubprotocol(headerVals []string, serverPreferred []string) string 
 		return ""
 	}
 	for _, pref := range serverPreferred {
-		if orig, ok := offered[strings.ToLower(strings.TrimSpace(pref))]; ok {
-			return orig
+		canonical := strings.TrimSpace(pref)
+		if _, ok := offered[strings.ToLower(canonical)]; ok {
+			return canonical
 		}
 	}
 	return ""
@@ -385,6 +389,22 @@ func Dial(ctx context.Context, rawURL string, opts DialOptions) (*Conn, error) {
 		return nil, fmt.Errorf("%w: Sec-WebSocket-Accept mismatch", ErrBadHandshake)
 	}
 	subproto := strings.TrimSpace(resp.Header.Get("Sec-WebSocket-Protocol"))
+	if len(opts.Subprotocols) > 0 {
+		matched := false
+		for _, sp := range opts.Subprotocols {
+			if subproto != "" && strings.EqualFold(strings.TrimSpace(sp), subproto) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			_ = resp.Body.Close()
+			br.Reset(nil)
+			readerPool.Put(br)
+			_ = netConn.Close()
+			return nil, fmt.Errorf("%w: Sec-WebSocket-Protocol %q not in requested %v", ErrBadHandshake, subproto, opts.Subprotocols)
+		}
+	}
 
 	// Clear dial deadline so subsequent reads/writes use connection deadlines explicitly.
 	_ = netConn.SetDeadline(time.Time{})
@@ -463,8 +483,17 @@ func (c *Conn) SetPongHandler(fn func([]byte)) {
 	c.cbMu.Unlock()
 }
 
+// SetFrameRateChecker registers an optional per-frame rate-limit check invoked
+// inside readFrame on every incoming wire frame (including Ping, Pong, and Continuation).
+// Returning false closes the connection with ClosePolicyViolation (1008).
+func (c *Conn) SetFrameRateChecker(fn func() bool) {
+	c.cbMu.Lock()
+	c.frameRateCheck = fn
+	c.cbMu.Unlock()
+}
+
 // ReadText reads the next complete text message (handling fragmented continuation frames,
-// pings, pongs, and close frames automatically).
+// pings, pongs, and close frames automatically). Binary frames are rejected with 1003.
 func (c *Conn) ReadText() ([]byte, error) {
 	for {
 		op, data, err := c.ReadMessage()
@@ -475,7 +504,8 @@ func (c *Conn) ReadText() ([]byte, error) {
 			return data, nil
 		}
 		if op == OpBinary {
-			return data, nil
+			_ = c.CloseWithCode(CloseUnsupportedData, "OCPP-J requires UTF-8 text frames")
+			return nil, ErrProtocolViolation
 		}
 	}
 }
@@ -528,6 +558,14 @@ func (c *Conn) ReadMessage() (byte, []byte, error) {
 				}
 				if len(payload) >= 2 {
 					code = binary.BigEndian.Uint16(payload[:2])
+					if !isValidWireCloseCode(code) {
+						_ = c.CloseWithCode(CloseProtocolError, "invalid close status code")
+						return 0, nil, ErrProtocolViolation
+					}
+					if !utf8.Valid(payload[2:]) {
+						_ = c.CloseWithCode(CloseInvalidPayload, "invalid UTF-8 in close reason")
+						return 0, nil, ErrProtocolViolation
+					}
 					reason = string(payload[2:])
 				}
 				_ = c.writeCloseFrame(code, reason)
@@ -547,6 +585,10 @@ func (c *Conn) ReadMessage() (byte, []byte, error) {
 				return 0, nil, ErrProtocolViolation
 			}
 			if fin {
+				if op == OpText && !utf8.Valid(payload) {
+					_ = c.CloseWithCode(CloseInvalidPayload, "invalid UTF-8 in text frame")
+					return 0, nil, ErrProtocolViolation
+				}
 				return op, payload, nil
 			}
 			msgOp = op
@@ -567,6 +609,10 @@ func (c *Conn) ReadMessage() (byte, []byte, error) {
 			}
 			assembled = append(assembled, payload...)
 			if fin {
+				if msgOp == OpText && !utf8.Valid(assembled) {
+					_ = c.CloseWithCode(CloseInvalidPayload, "invalid UTF-8 in text frame")
+					return 0, nil, ErrProtocolViolation
+				}
 				return msgOp, assembled, nil
 			}
 		default:
@@ -574,6 +620,20 @@ func (c *Conn) ReadMessage() (byte, []byte, error) {
 			return 0, nil, ErrProtocolViolation
 		}
 	}
+}
+
+func isValidWireCloseCode(code uint16) bool {
+	if code < 1000 || code >= 5000 {
+		return false
+	}
+	if code >= 1016 && code <= 2999 {
+		return false
+	}
+	switch code {
+	case 1004, 1005, 1006, 1015:
+		return false
+	}
+	return true
 }
 
 func (c *Conn) readFrame() (fin bool, rsv byte, op byte, payload []byte, err error) {
@@ -584,6 +644,15 @@ func (c *Conn) readFrame() (fin bool, rsv byte, op byte, payload []byte, err err
 	if _, err := io.ReadFull(c.br, hdr[:]); err != nil {
 		return false, 0, 0, nil, err
 	}
+
+	c.cbMu.RLock()
+	rateFn := c.frameRateCheck
+	c.cbMu.RUnlock()
+	if rateFn != nil && !rateFn() {
+		_ = c.CloseWithCode(ClosePolicyViolation, "frame rate limit exceeded")
+		return false, 0, 0, nil, ErrProtocolViolation
+	}
+
 	fin = (hdr[0] & 0x80) != 0
 	rsv = (hdr[0] >> 4) & 0x07
 	op = hdr[0] & 0x0F
@@ -606,6 +675,10 @@ func (c *Conn) readFrame() (fin bool, rsv byte, op byte, payload []byte, err err
 			return false, 0, 0, nil, err
 		}
 		length = uint64(binary.BigEndian.Uint16(ext[:]))
+		if length < 126 {
+			_ = c.CloseWithCode(CloseProtocolError, "non-minimal 16-bit payload length")
+			return false, 0, 0, nil, ErrProtocolViolation
+		}
 	case 127:
 		var ext [8]byte
 		if _, err := io.ReadFull(c.br, ext[:]); err != nil {
@@ -613,6 +686,11 @@ func (c *Conn) readFrame() (fin bool, rsv byte, op byte, payload []byte, err err
 		}
 		length = binary.BigEndian.Uint64(ext[:])
 		if length&(1<<63) != 0 {
+			_ = c.CloseWithCode(CloseProtocolError, "invalid 64-bit payload length")
+			return false, 0, 0, nil, ErrProtocolViolation
+		}
+		if length <= 0xFFFF {
+			_ = c.CloseWithCode(CloseProtocolError, "non-minimal 64-bit payload length")
 			return false, 0, 0, nil, ErrProtocolViolation
 		}
 	}
@@ -633,14 +711,28 @@ func (c *Conn) readFrame() (fin bool, rsv byte, op byte, payload []byte, err err
 		}
 	}
 
-	payload = make([]byte, int(length))
 	if length > 0 {
-		if _, err := io.ReadFull(c.br, payload); err != nil {
-			return false, 0, 0, nil, err
-		}
-		if masked {
-			for i := range payload {
-				payload[i] ^= maskKey[i&3]
+		var scratch [4096]byte
+		lr := io.LimitReader(c.br, int64(length))
+		var offset uint64
+		for offset < length {
+			toRead := len(scratch)
+			if rem := length - offset; rem < uint64(toRead) {
+				toRead = int(rem)
+			}
+			n, rerr := io.ReadFull(lr, scratch[:toRead])
+			if n > 0 {
+				chunk := scratch[:n]
+				if masked {
+					for i := 0; i < n; i++ {
+						chunk[i] ^= maskKey[(int(offset)+i)&3]
+					}
+				}
+				payload = append(payload, chunk...)
+				offset += uint64(n)
+			}
+			if rerr != nil {
+				return false, 0, 0, nil, rerr
 			}
 		}
 	}

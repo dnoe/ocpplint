@@ -62,3 +62,60 @@ func TestLintValidSessionAndFailures(t *testing.T) {
 		}
 	}
 }
+
+func TestVersionSpecificEnumsCallErrorsFullDuplexAndUnansweredWarn(t *testing.T) {
+	// 2.0.1: Available -> Reserved -> Occupied -> Available + full-duplex ReserveNow + GetBaseReport.
+	ok201 := `
+[2,"1","BootNotification",{"reason":"PowerUp","chargingStation":{"model":"TerraDC","vendorName":"ABB"}}]
+[3,"1",{"status":"Accepted","currentTime":"2026-12-09T23:00:00Z","interval":300}]
+[2,"2","StatusNotification",{"timestamp":"2026-12-09T23:00:00Z","connectorStatus":"Available","evseId":1,"connectorId":1}]
+[3,"2",{}]
+[2,"cp1","Heartbeat",{}]
+[2,"srv1","ReserveNow",{"id":1,"evseId":1}]
+[3,"cp1",{"currentTime":"2026-12-09T23:00:01Z"}]
+[3,"srv1",{"status":"Accepted"}]
+[2,"cp2","Heartbeat",{}]
+[2,"srv2","GetBaseReport",{"requestId":1,"reportBase":"SummaryInventory"}]
+[3,"cp2",{"currentTime":"2026-12-09T23:00:02Z"}]
+[3,"srv2",{"status":"Accepted"}]
+[2,"3","StatusNotification",{"timestamp":"2026-12-09T23:01:00Z","connectorStatus":"Reserved","evseId":1,"connectorId":1}]
+[3,"3",{}]
+[2,"4","StatusNotification",{"timestamp":"2026-12-09T23:02:00Z","connectorStatus":"Occupied","evseId":1,"connectorId":1}]
+[3,"4",{}]
+[2,"5","StatusNotification",{"timestamp":"2026-12-09T23:03:00Z","connectorStatus":"Available","evseId":1,"connectorId":1}]
+[3,"5",{}]
+`
+	rep201 := LintJSONL([]byte(ok201), rpc.Version201)
+	if !rep201.OK || rep201.Errors != 0 || rep201.Warnings != 0 {
+		t.Fatalf("expected valid 2.0.1 trace, got %+v", rep201)
+	}
+
+	// Unanswered CALL at EOF emits WARN_UNANSWERED_CALL.
+	unanswered := `[2,"u1","Heartbeat",{}]`
+	repWarn := LintJSONL([]byte(unanswered), rpc.Version16)
+	if !repWarn.OK || repWarn.Warnings != 1 || repWarn.Diagnostics[0].Code != "WARN_UNANSWERED_CALL" {
+		t.Fatalf("expected WARN_UNANSWERED_CALL, got %+v", repWarn)
+	}
+
+	// Version-specific CALLERROR rejection + Preparing rejected on 2.0.1 frame 1 + BootNotification required fields.
+	bad201 := `
+[2,"b1","BootNotification",{"reason":"PowerUp"}]
+[3,"b1",{}]
+[2,"s1","StatusNotification",{"timestamp":"2026-12-09T23:00:00Z","connectorStatus":"Preparing","evseId":1,"connectorId":1}]
+[3,"s1",{}]
+[4,"x1","FormationViolation","bad",{}]
+`
+	repBad201 := LintJSONL([]byte(bad201), rpc.Version201)
+	if repBad201.OK {
+		t.Fatalf("expected bad 2.0.1 trace to fail")
+	}
+	seen := map[string]bool{}
+	for _, d := range repBad201.Diagnostics {
+		seen[d.Code] = true
+	}
+	for _, want := range []string{"ERR_MISSING_REQUIRED_FIELD", "ERR_INVALID_STATUS", "ERR_INVALID_CALLERROR_CODE"} {
+		if !seen[want] {
+			t.Fatalf("missing %s in %+v", want, repBad201.Diagnostics)
+		}
+	}
+}

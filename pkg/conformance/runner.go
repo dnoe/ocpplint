@@ -149,16 +149,34 @@ func runOfflineChecks(corpus *Corpus, record func(CheckResult)) {
 		msg, err := rpc.ParseMessage([]byte(tc.Input))
 		if !tc.ExpectOK {
 			ok := err != nil
-			if !ok && msg.TypeID == rpc.MessageTypeCall {
+			detail := ""
+			if !ok && (msg.TypeID == rpc.MessageTypeCall || msg.TypeID == rpc.MessageTypeCallError) {
 				// Also check if linter rejects it
 				rep := state.LintJSONL([]byte(tc.Input), tc.Proto)
 				ok = !rep.OK
+				if ok && tc.ExpectDiagCode != "" {
+					found := false
+					for _, d := range rep.Diagnostics {
+						if d.Code == tc.ExpectDiagCode {
+							found = true
+							break
+						}
+					}
+					if !found {
+						ok = false
+						detail = fmt.Sprintf("missing expected diag %s", tc.ExpectDiagCode)
+					}
+				}
+			}
+			if !ok && detail == "" {
+				detail = "expected failure but frame passed"
 			}
 			record(CheckResult{
 				Name:       tc.Name,
 				Category:   tc.Category,
 				Passed:     ok,
 				DurationMs: time.Since(start).Milliseconds(),
+				Detail:     detail,
 			})
 			continue
 		}
@@ -168,7 +186,22 @@ func runOfflineChecks(corpus *Corpus, record func(CheckResult)) {
 			continue
 		}
 		if msg.TypeID != rpc.MessageTypeCall {
-			record(CheckResult{Name: tc.Name, Category: tc.Category, Passed: true, DurationMs: time.Since(start).Milliseconds()})
+			ok := true
+			detail := ""
+			if tc.ExpectQuirk != "" {
+				found := false
+				for _, q := range msg.QuirksRepaired {
+					if q == tc.ExpectQuirk {
+						found = true
+						break
+					}
+				}
+				if !found {
+					ok = false
+					detail = fmt.Sprintf("missing quirk %q in %v", tc.ExpectQuirk, msg.QuirksRepaired)
+				}
+			}
+			record(CheckResult{Name: tc.Name, Category: tc.Category, Passed: ok, DurationMs: time.Since(start).Milliseconds(), Detail: detail})
 			continue
 		}
 		nf, err := rpc.NormalizeCall(tc.Proto, msg)
@@ -189,6 +222,34 @@ func runOfflineChecks(corpus *Corpus, record func(CheckResult)) {
 		if ok && tc.ExpectPowerMw != 0 && nf.Metrics.PowerActiveImportMw != tc.ExpectPowerMw {
 			ok = false
 			detail = fmt.Sprintf("power_mw=%d want %d", nf.Metrics.PowerActiveImportMw, tc.ExpectPowerMw)
+		}
+		if ok && tc.ExpectPowerKW != "" && nf.Metrics.PowerKW != tc.ExpectPowerKW {
+			ok = false
+			detail = fmt.Sprintf("power_kw=%q want %q", nf.Metrics.PowerKW, tc.ExpectPowerKW)
+		}
+		if ok && tc.ExpectCurrentMa != 0 && nf.Metrics.CurrentImportMa != tc.ExpectCurrentMa {
+			ok = false
+			detail = fmt.Sprintf("current_ma=%d want %d", nf.Metrics.CurrentImportMa, tc.ExpectCurrentMa)
+		}
+		if ok && tc.ExpectVoltageMv != 0 && nf.Metrics.VoltageMv != tc.ExpectVoltageMv {
+			ok = false
+			detail = fmt.Sprintf("voltage_mv=%d want %d", nf.Metrics.VoltageMv, tc.ExpectVoltageMv)
+		}
+		if ok && tc.ExpectFrequencyMhz != 0 && nf.Metrics.FrequencyMhz != tc.ExpectFrequencyMhz {
+			ok = false
+			detail = fmt.Sprintf("frequency_mhz=%d want %d", nf.Metrics.FrequencyMhz, tc.ExpectFrequencyMhz)
+		}
+		if ok && tc.ExpectSoCBp != 0 && nf.Metrics.SoCBp != tc.ExpectSoCBp {
+			ok = false
+			detail = fmt.Sprintf("soc_bp=%d want %d", nf.Metrics.SoCBp, tc.ExpectSoCBp)
+		}
+		if ok && tc.ExpectTempCX100 != 0 && nf.Metrics.TempCX100 != tc.ExpectTempCX100 {
+			ok = false
+			detail = fmt.Sprintf("temp_c_x100=%d want %d", nf.Metrics.TempCX100, tc.ExpectTempCX100)
+		}
+		if ok && tc.ExpectTimestamp != "" && nf.ChargerTimestamp != tc.ExpectTimestamp {
+			ok = false
+			detail = fmt.Sprintf("charger_timestamp=%q want %q", nf.ChargerTimestamp, tc.ExpectTimestamp)
 		}
 		if ok && tc.ExpectQuirk != "" {
 			found := false

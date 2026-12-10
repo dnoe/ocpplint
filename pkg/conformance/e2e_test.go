@@ -5,13 +5,13 @@ import (
 	"testing"
 )
 
-func TestOfflineConformanceCorpus60Plus(t *testing.T) {
+func TestOfflineConformanceCorpus100Plus(t *testing.T) {
 	corpus, err := LoadCorpus()
 	if err != nil {
 		t.Fatalf("LoadCorpus: %v", err)
 	}
-	if len(corpus.Cases) < 60 {
-		t.Fatalf("expected >= 60 golden conformance vectors, got %d", len(corpus.Cases))
+	if len(corpus.Cases) < 100 {
+		t.Fatalf("expected >= 100 golden conformance vectors, got %d", len(corpus.Cases))
 	}
 	rep, err := Run(context.Background(), Config{Profile: "offline"})
 	if err != nil {

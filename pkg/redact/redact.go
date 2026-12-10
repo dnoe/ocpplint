@@ -6,6 +6,7 @@ package redact
 import (
 	"bufio"
 	"bytes"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -20,8 +21,15 @@ var (
 	macRe        = regexp.MustCompile(`\b(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}\b`)
 )
 
-// RedactTrace scrubs PII/secrets across a multi-line .jsonl trace or single OCPP-J frame.
+// RedactTrace scrubs PII/secrets across a multi-line .jsonl trace or single OCPP-J frame
+// using a fresh random per-call salt so tokens preserve intra-trace correlation without
+// exposing unsalted hashes.
 func RedactTrace(input []byte) []byte {
+	return RedactTraceWithSalt(input, randomSalt())
+}
+
+// RedactTraceWithSalt scrubs PII/secrets across a trace using an explicit salt.
+func RedactTraceWithSalt(input []byte, salt string) []byte {
 	var out bytes.Buffer
 	scanner := bufio.NewScanner(bytes.NewReader(input))
 	scanner.Buffer(make([]byte, 0, 64*1024), 4<<20)
@@ -32,7 +40,7 @@ func RedactTrace(input []byte) []byte {
 		}
 		first = false
 		line := scanner.Bytes()
-		redacted := RedactLine(line)
+		redacted := RedactLineWithSalt(line, salt)
 		out.Write(redacted)
 	}
 	if len(input) > 0 && input[len(input)-1] == '\n' {
@@ -41,8 +49,13 @@ func RedactTrace(input []byte) []byte {
 	return out.Bytes()
 }
 
-// RedactLine scrubs one OCPP-J frame, {dir, frame} envelope, or raw header line.
+// RedactLine scrubs one OCPP-J frame, {dir, frame} envelope, or raw header line using a random salt.
 func RedactLine(line []byte) []byte {
+	return RedactLineWithSalt(line, randomSalt())
+}
+
+// RedactLineWithSalt scrubs one OCPP-J frame, {dir, frame} envelope, or raw header line using salt.
+func RedactLineWithSalt(line []byte, salt string) []byte {
 	trimmed := bytes.TrimSpace(line)
 	if len(trimmed) == 0 {
 		return nil
@@ -65,7 +78,7 @@ func RedactLine(line []byte) []byte {
 		return []byte(s)
 	}
 
-	scrubValue(decoded, "")
+	scrubValue(decoded, "", salt)
 	b, err := json.Marshal(decoded)
 	if err != nil {
 		return trimmed
@@ -73,47 +86,101 @@ func RedactLine(line []byte) []byte {
 	return b
 }
 
-func scrubValue(v any, parentKey string) {
+func scrubValue(v any, parentKey, salt string) {
 	switch val := v.(type) {
 	case []any:
 		for _, elem := range val {
-			scrubValue(elem, parentKey)
+			scrubValue(elem, parentKey, salt)
 		}
 	case map[string]any:
+		skipValueScrub := false
+		if keyName, ok := val["key"].(string); ok && isSecretConfigKey(keyName) {
+			if s, ok := val["value"].(string); ok && s != "" {
+				val["value"] = maskToken("SEC", s, salt)
+				skipValueScrub = true
+			}
+		}
+		if varObj, ok := val["variable"].(map[string]any); ok {
+			if varName, ok := varObj["name"].(string); ok && isSecretConfigKey(varName) {
+				if s, ok := val["attributeValue"].(string); ok && s != "" {
+					val["attributeValue"] = maskToken("SEC", s, salt)
+				}
+				if s, ok := val["value"].(string); ok && s != "" {
+					val["value"] = maskToken("SEC", s, salt)
+					skipValueScrub = true
+				}
+			}
+		}
 		for k, child := range val {
 			kl := strings.ToLower(k)
 			switch kl {
-			case "idtag", "parentidtag", "idtoken":
+			case "idtag", "parentidtag", "idtoken", "additionalidtoken":
 				if s, ok := child.(string); ok && s != "" {
-					val[k] = maskToken("TAG", s)
+					val[k] = maskToken("TAG", s, salt)
 					continue
 				}
-			case "chargepointserialnumber", "chargeboxserialnumber", "meterserialnumber", "serialnumber", "iccid", "imsi", "vin", "macaddress", "mac", "emaid", "password", "authorization", "basicauth":
+			case "chargepointserialnumber", "chargeboxserialnumber", "meterserialnumber", "serialnumber",
+				"iccid", "imsi", "vin", "macaddress", "mac", "emaid", "password",
+				"authorization", "basicauth", "authorizationkey", "basicauthpassword":
 				if s, ok := child.(string); ok && s != "" {
-					val[k] = maskToken("SEC", s)
+					val[k] = maskToken("SEC", s, salt)
 					continue
 				}
 			}
 			// Preserve UniqueId, Action, measurands, and numeric int64 Wh registers untouched.
-			if kl == "value" {
+			if kl == "value" && !skipValueScrub {
 				if s, ok := child.(string); ok {
-					// Scrub if it looks like a MAC address or VIN in a string value, otherwise keep numeric strings intact.
+					// Scrub if it looks like a MAC address or VIN (with >= 1 alpha char) in a string value,
+					// otherwise keep numeric strings (including 17-digit Wh registers) intact.
 					if macRe.MatchString(s) {
-						val[k] = macRe.ReplaceAllString(s, "XX:XX:XX:XX:XX:XX")
-						continue
+						s = macRe.ReplaceAllString(s, "XX:XX:XX:XX:XX:XX")
 					}
 					if vinRe.MatchString(s) {
-						val[k] = maskToken("VIN", s)
-						continue
+						s = vinRe.ReplaceAllStringFunc(s, func(m string) string {
+							if hasASCIIAlpha(m) {
+								return maskToken("VIN", m, salt)
+							}
+							return m
+						})
 					}
+					val[k] = s
+					continue
 				}
 			}
-			scrubValue(child, kl)
+			scrubValue(child, kl, salt)
 		}
 	}
 }
 
-func maskToken(prefix, raw string) string {
-	sum := sha256.Sum256([]byte(strings.TrimSpace(raw)))
+func isSecretConfigKey(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "authorizationkey", "basicauthpassword":
+		return true
+	default:
+		return false
+	}
+}
+
+func hasASCIIAlpha(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 'A' && s[i] <= 'Z' {
+			return true
+		}
+	}
+	return false
+}
+
+func randomSalt() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
+func maskToken(prefix, raw, salt string) string {
+	h := sha256.New()
+	_, _ = h.Write([]byte(salt))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(strings.TrimSpace(raw)))
+	sum := h.Sum(nil)
 	return prefix + "_" + hex.EncodeToString(sum[:4])
 }
