@@ -1,0 +1,813 @@
+// Package ws implements a zero-dependency RFC 6455 WebSocket client and server
+// tailored for OCPP 1.6-J and OCPP 2.0.1 JSON-RPC connections.
+package ws
+
+import (
+	"bufio"
+	"context"
+	"crypto/rand"
+	"crypto/sha1"
+	"crypto/tls"
+	"encoding/base64"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/textproto"
+	"net/url"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+const (
+	// DefaultMaxFrameBytes caps individual frames and reassembled fragmented messages at 256 KiB.
+	DefaultMaxFrameBytes = 256 << 10
+
+	// RFC 6455 opcodes.
+	OpContinuation byte = 0x0
+	OpText         byte = 0x1
+	OpBinary       byte = 0x2
+	OpClose        byte = 0x8
+	OpPing         byte = 0x9
+	OpPong         byte = 0xA
+
+	// RFC 6455 close status codes.
+	CloseNormalClosure   uint16 = 1000
+	CloseGoingAway       uint16 = 1001
+	CloseProtocolError   uint16 = 1002
+	CloseUnsupportedData uint16 = 1003
+	ClosePolicyViolation uint16 = 1008
+	CloseMessageTooBig   uint16 = 1009
+
+	wsGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+)
+
+var (
+	ErrFrameTooLarge     = errors.New("ws: frame exceeds max size")
+	ErrProtocolViolation = errors.New("ws: RFC 6455 protocol violation")
+	ErrClosed            = errors.New("ws: connection closed")
+	ErrBadHandshake      = errors.New("ws: invalid websocket handshake")
+)
+
+// CloseError represents an RFC 6455 close frame received from the peer.
+type CloseError struct {
+	Code   uint16
+	Reason string
+}
+
+func (e *CloseError) Error() string {
+	if e.Reason == "" {
+		return fmt.Sprintf("ws: close %d", e.Code)
+	}
+	return fmt.Sprintf("ws: close %d (%s)", e.Code, e.Reason)
+}
+
+var readerPool = sync.Pool{
+	New: func() any {
+		return bufio.NewReaderSize(nil, 4096)
+	},
+}
+
+var writeBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 4096)
+		return &b
+	},
+}
+
+// Conn represents an RFC 6455 WebSocket connection (server or client).
+type Conn struct {
+	conn         net.Conn
+	br           *bufio.Reader
+	pooledReader bool
+	isServer     bool
+	subprotocol  string
+	maxFrame     int
+
+	writeMu sync.Mutex
+	closed  atomic.Bool
+
+	cbMu   sync.RWMutex
+	onPing func([]byte)
+	onPong func([]byte)
+}
+
+// DialOptions configures a WebSocket client connection.
+type DialOptions struct {
+	Username     string
+	Password     string
+	Subprotocols []string
+	Headers      http.Header
+	TLSConfig    *tls.Config
+	MaxFrameSize int
+	DialTimeout  time.Duration
+}
+
+// ComputeAccept calculates the RFC 6455 Sec-WebSocket-Accept header for a Sec-WebSocket-Key.
+func ComputeAccept(key string) string {
+	h := sha1.New()
+	_, _ = io.WriteString(h, strings.TrimSpace(key))
+	_, _ = io.WriteString(h, wsGUID)
+	return base64.StdEncoding.EncodeToString(h.Sum(nil))
+}
+
+// NegotiateSubprotocol selects the best matching subprotocol from the client's
+// Sec-WebSocket-Protocol header, preferring serverPreferred order (e.g. ocpp2.0.1, ocpp1.6).
+func NegotiateSubprotocol(headerVals []string, serverPreferred []string) string {
+	if len(serverPreferred) == 0 {
+		serverPreferred = []string{"ocpp2.0.1", "ocpp1.6"}
+	}
+	offered := make(map[string]string)
+	for _, raw := range headerVals {
+		for _, part := range strings.Split(raw, ",") {
+			p := strings.TrimSpace(part)
+			if p != "" {
+				offered[strings.ToLower(p)] = p
+			}
+		}
+	}
+	if len(offered) == 0 {
+		return ""
+	}
+	for _, pref := range serverPreferred {
+		if orig, ok := offered[strings.ToLower(strings.TrimSpace(pref))]; ok {
+			return orig
+		}
+	}
+	return ""
+}
+
+// Upgrade upgrades an incoming HTTP/1.1 request to an RFC 6455 WebSocket connection.
+func Upgrade(w http.ResponseWriter, r *http.Request, subprotocols []string) (*Conn, error) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return nil, ErrBadHandshake
+	}
+	if !headerContainsToken(r.Header, "Connection", "upgrade") ||
+		!strings.EqualFold(strings.TrimSpace(r.Header.Get("Upgrade")), "websocket") {
+		http.Error(w, "Bad Request: Upgrade required", http.StatusBadRequest)
+		return nil, ErrBadHandshake
+	}
+	if strings.TrimSpace(r.Header.Get("Sec-WebSocket-Version")) != "13" {
+		w.Header().Set("Sec-WebSocket-Version", "13")
+		http.Error(w, "Upgrade Required: Sec-WebSocket-Version 13", http.StatusUpgradeRequired)
+		return nil, ErrBadHandshake
+	}
+	wsKey := strings.TrimSpace(r.Header.Get("Sec-WebSocket-Key"))
+	if decoded, err := base64.StdEncoding.DecodeString(wsKey); err != nil || len(decoded) != 16 {
+		http.Error(w, "Bad Request: invalid Sec-WebSocket-Key", http.StatusBadRequest)
+		return nil, ErrBadHandshake
+	}
+
+	proto := NegotiateSubprotocol(r.Header.Values("Sec-WebSocket-Protocol"), subprotocols)
+	hj, ok := w.(http.Hijacker)
+	if !ok {
+		http.Error(w, "WebSocket hijacking unsupported", http.StatusInternalServerError)
+		return nil, errors.New("ws: http.ResponseWriter does not implement http.Hijacker")
+	}
+
+	netConn, bufrw, err := hj.Hijack()
+	if err != nil {
+		return nil, fmt.Errorf("ws: hijack: %w", err)
+	}
+
+	accept := ComputeAccept(wsKey)
+	var sb strings.Builder
+	sb.WriteString("HTTP/1.1 101 Switching Protocols\r\n")
+	sb.WriteString("Upgrade: websocket\r\n")
+	sb.WriteString("Connection: Upgrade\r\n")
+	sb.WriteString("Sec-WebSocket-Accept: ")
+	sb.WriteString(accept)
+	sb.WriteString("\r\n")
+	if proto != "" {
+		sb.WriteString("Sec-WebSocket-Protocol: ")
+		sb.WriteString(proto)
+		sb.WriteString("\r\n")
+	}
+	sb.WriteString("\r\n")
+
+	if _, err := io.WriteString(netConn, sb.String()); err != nil {
+		_ = netConn.Close()
+		return nil, fmt.Errorf("ws: write 101 response: %w", err)
+	}
+
+	var br *bufio.Reader
+	pooled := false
+	if bufrw != nil && bufrw.Reader != nil && bufrw.Reader.Buffered() > 0 {
+		br = bufrw.Reader
+	} else {
+		br = readerPool.Get().(*bufio.Reader)
+		br.Reset(netConn)
+		pooled = true
+	}
+
+	return &Conn{
+		conn:         netConn,
+		br:           br,
+		pooledReader: pooled,
+		isServer:     true,
+		subprotocol:  proto,
+		maxFrame:     DefaultMaxFrameBytes,
+	}, nil
+}
+
+// Dial connects to a ws:// or wss:// endpoint and performs an RFC 6455 client handshake.
+func Dial(ctx context.Context, rawURL string, opts DialOptions) (*Conn, error) {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return nil, fmt.Errorf("ws: parse url: %w", err)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "ws" && scheme != "wss" {
+		return nil, fmt.Errorf("ws: unsupported scheme %q", u.Scheme)
+	}
+	host := u.Host
+	if !strings.Contains(host, ":") {
+		if scheme == "wss" {
+			host += ":443"
+		} else {
+			host += ":80"
+		}
+	}
+
+	timeout := opts.DialTimeout
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+	dialer := &net.Dialer{Timeout: timeout}
+	var netConn net.Conn
+	if scheme == "wss" {
+		tlsCfg := opts.TLSConfig
+		if tlsCfg == nil {
+			tlsCfg = &tls.Config{MinVersion: tls.VersionTLS12}
+		} else {
+			tlsCfg = tlsCfg.Clone()
+		}
+		if tlsCfg.ServerName == "" {
+			tlsCfg.ServerName = u.Hostname()
+		}
+		td := tls.Dialer{NetDialer: dialer, Config: tlsCfg}
+		netConn, err = td.DialContext(ctx, "tcp", host)
+	} else {
+		netConn, err = dialer.DialContext(ctx, "tcp", host)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("ws: dial %s: %w", host, err)
+	}
+
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = netConn.SetDeadline(deadline)
+	}
+
+	var keyRaw [16]byte
+	if _, err := rand.Read(keyRaw[:]); err != nil {
+		_ = netConn.Close()
+		return nil, err
+	}
+	wsKey := base64.StdEncoding.EncodeToString(keyRaw[:])
+
+	reqPath := u.EscapedPath()
+	if reqPath == "" {
+		reqPath = "/"
+	}
+	if u.RawQuery != "" {
+		reqPath += "?" + u.RawQuery
+	}
+
+	user := opts.Username
+	pass := opts.Password
+	if user == "" && u.User != nil {
+		user = u.User.Username()
+		pass, _ = u.User.Password()
+	}
+
+	var reqBuf strings.Builder
+	reqBuf.WriteString("GET ")
+	reqBuf.WriteString(reqPath)
+	reqBuf.WriteString(" HTTP/1.1\r\n")
+	reqBuf.WriteString("Host: ")
+	reqBuf.WriteString(u.Host)
+	reqBuf.WriteString("\r\n")
+	reqBuf.WriteString("Upgrade: websocket\r\n")
+	reqBuf.WriteString("Connection: Upgrade\r\n")
+	reqBuf.WriteString("Sec-WebSocket-Key: ")
+	reqBuf.WriteString(wsKey)
+	reqBuf.WriteString("\r\n")
+	reqBuf.WriteString("Sec-WebSocket-Version: 13\r\n")
+	if len(opts.Subprotocols) > 0 {
+		reqBuf.WriteString("Sec-WebSocket-Protocol: ")
+		reqBuf.WriteString(strings.Join(opts.Subprotocols, ", "))
+		reqBuf.WriteString("\r\n")
+	}
+	if user != "" || pass != "" {
+		cred := base64.StdEncoding.EncodeToString([]byte(user + ":" + pass))
+		reqBuf.WriteString("Authorization: Basic ")
+		reqBuf.WriteString(cred)
+		reqBuf.WriteString("\r\n")
+	}
+	for k, vals := range opts.Headers {
+		ck := textproto.CanonicalMIMEHeaderKey(k)
+		switch ck {
+		case "Host", "Upgrade", "Connection", "Sec-Websocket-Key", "Sec-Websocket-Version", "Sec-Websocket-Protocol", "Authorization":
+			continue
+		}
+		for _, v := range vals {
+			reqBuf.WriteString(ck)
+			reqBuf.WriteString(": ")
+			reqBuf.WriteString(v)
+			reqBuf.WriteString("\r\n")
+		}
+	}
+	reqBuf.WriteString("\r\n")
+
+	if _, err := io.WriteString(netConn, reqBuf.String()); err != nil {
+		_ = netConn.Close()
+		return nil, fmt.Errorf("ws: write handshake: %w", err)
+	}
+
+	br := readerPool.Get().(*bufio.Reader)
+	br.Reset(netConn)
+	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodGet})
+	if err != nil {
+		br.Reset(nil)
+		readerPool.Put(br)
+		_ = netConn.Close()
+		return nil, fmt.Errorf("ws: read handshake response: %w", err)
+	}
+	if resp.StatusCode != http.StatusSwitchingProtocols {
+		_ = resp.Body.Close()
+		br.Reset(nil)
+		readerPool.Put(br)
+		_ = netConn.Close()
+		return nil, fmt.Errorf("%w: HTTP %d", ErrBadHandshake, resp.StatusCode)
+	}
+	if !strings.EqualFold(strings.TrimSpace(resp.Header.Get("Upgrade")), "websocket") ||
+		!headerContainsToken(resp.Header, "Connection", "upgrade") {
+		br.Reset(nil)
+		readerPool.Put(br)
+		_ = netConn.Close()
+		return nil, fmt.Errorf("%w: missing Upgrade headers", ErrBadHandshake)
+	}
+	expectedAccept := ComputeAccept(wsKey)
+	if strings.TrimSpace(resp.Header.Get("Sec-WebSocket-Accept")) != expectedAccept {
+		br.Reset(nil)
+		readerPool.Put(br)
+		_ = netConn.Close()
+		return nil, fmt.Errorf("%w: Sec-WebSocket-Accept mismatch", ErrBadHandshake)
+	}
+	subproto := strings.TrimSpace(resp.Header.Get("Sec-WebSocket-Protocol"))
+
+	// Clear dial deadline so subsequent reads/writes use connection deadlines explicitly.
+	_ = netConn.SetDeadline(time.Time{})
+
+	maxFrame := opts.MaxFrameSize
+	if maxFrame <= 0 {
+		maxFrame = DefaultMaxFrameBytes
+	}
+	return &Conn{
+		conn:         netConn,
+		br:           br,
+		pooledReader: true,
+		isServer:     false,
+		subprotocol:  subproto,
+		maxFrame:     maxFrame,
+	}, nil
+}
+
+// Subprotocol returns the negotiated WebSocket subprotocol (e.g. "ocpp2.0.1" or "ocpp1.6").
+func (c *Conn) Subprotocol() string {
+	if c == nil {
+		return ""
+	}
+	return c.subprotocol
+}
+
+// RemoteAddr returns the remote network address.
+func (c *Conn) RemoteAddr() net.Addr {
+	if c == nil || c.conn == nil {
+		return nil
+	}
+	return c.conn.RemoteAddr()
+}
+
+// LocalAddr returns the local network address.
+func (c *Conn) LocalAddr() net.Addr {
+	if c == nil || c.conn == nil {
+		return nil
+	}
+	return c.conn.LocalAddr()
+}
+
+// SetMaxFrameSize overrides the maximum accepted frame and reassembled message size.
+func (c *Conn) SetMaxFrameSize(n int) {
+	if n > 0 {
+		c.maxFrame = n
+	}
+}
+
+// SetReadDeadline sets the read deadline on the underlying connection.
+func (c *Conn) SetReadDeadline(t time.Time) error {
+	return c.conn.SetReadDeadline(t)
+}
+
+// SetWriteDeadline sets the write deadline on the underlying connection.
+func (c *Conn) SetWriteDeadline(t time.Time) error {
+	return c.conn.SetWriteDeadline(t)
+}
+
+// SetDeadline sets both read and write deadlines on the underlying connection.
+func (c *Conn) SetDeadline(t time.Time) error {
+	return c.conn.SetDeadline(t)
+}
+
+// SetPingHandler registers an optional callback invoked whenever a Ping frame arrives.
+func (c *Conn) SetPingHandler(fn func([]byte)) {
+	c.cbMu.Lock()
+	c.onPing = fn
+	c.cbMu.Unlock()
+}
+
+// SetPongHandler registers an optional callback invoked whenever a Pong frame arrives.
+func (c *Conn) SetPongHandler(fn func([]byte)) {
+	c.cbMu.Lock()
+	c.onPong = fn
+	c.cbMu.Unlock()
+}
+
+// ReadText reads the next complete text message (handling fragmented continuation frames,
+// pings, pongs, and close frames automatically).
+func (c *Conn) ReadText() ([]byte, error) {
+	for {
+		op, data, err := c.ReadMessage()
+		if err != nil {
+			return nil, err
+		}
+		if op == OpText {
+			return data, nil
+		}
+		if op == OpBinary {
+			return data, nil
+		}
+	}
+}
+
+// ReadMessage reads one complete data message (OpText or OpBinary), automatically handling
+// control frames (Ping, Pong, Close) even when interleaved inside fragmented messages.
+func (c *Conn) ReadMessage() (byte, []byte, error) {
+	var msgOp byte
+	var assembled []byte
+	inFrag := false
+
+	for {
+		fin, rsv, op, payload, err := c.readFrame()
+		if err != nil {
+			return 0, nil, err
+		}
+		if rsv != 0 {
+			_ = c.CloseWithCode(CloseProtocolError, "reserved bits unsupported")
+			return 0, nil, ErrProtocolViolation
+		}
+
+		// Control frames (bit 3 set): must not be fragmented and <= 125 bytes.
+		if op&0x08 != 0 {
+			if !fin || len(payload) > 125 {
+				_ = c.CloseWithCode(CloseProtocolError, "invalid control frame")
+				return 0, nil, ErrProtocolViolation
+			}
+			switch op {
+			case OpPing:
+				_ = c.WritePong(payload)
+				c.cbMu.RLock()
+				fn := c.onPing
+				c.cbMu.RUnlock()
+				if fn != nil {
+					fn(payload)
+				}
+			case OpPong:
+				c.cbMu.RLock()
+				fn := c.onPong
+				c.cbMu.RUnlock()
+				if fn != nil {
+					fn(payload)
+				}
+			case OpClose:
+				code := CloseNormalClosure
+				var reason string
+				if len(payload) == 1 {
+					_ = c.CloseWithCode(CloseProtocolError, "invalid close payload")
+					return 0, nil, ErrProtocolViolation
+				}
+				if len(payload) >= 2 {
+					code = binary.BigEndian.Uint16(payload[:2])
+					reason = string(payload[2:])
+				}
+				_ = c.writeCloseFrame(code, reason)
+				_ = c.Close()
+				return 0, nil, &CloseError{Code: code, Reason: reason}
+			default:
+				_ = c.CloseWithCode(CloseProtocolError, "unknown control opcode")
+				return 0, nil, ErrProtocolViolation
+			}
+			continue
+		}
+
+		switch op {
+		case OpText, OpBinary:
+			if inFrag {
+				_ = c.CloseWithCode(CloseProtocolError, "unexpected data frame during fragmentation")
+				return 0, nil, ErrProtocolViolation
+			}
+			if fin {
+				return op, payload, nil
+			}
+			msgOp = op
+			inFrag = true
+			assembled = append(assembled[:0], payload...)
+			if len(assembled) > c.maxFrame {
+				_ = c.CloseWithCode(CloseMessageTooBig, "message too big")
+				return 0, nil, ErrFrameTooLarge
+			}
+		case OpContinuation:
+			if !inFrag {
+				_ = c.CloseWithCode(CloseProtocolError, "unexpected continuation frame")
+				return 0, nil, ErrProtocolViolation
+			}
+			if len(assembled)+len(payload) > c.maxFrame {
+				_ = c.CloseWithCode(CloseMessageTooBig, "message too big")
+				return 0, nil, ErrFrameTooLarge
+			}
+			assembled = append(assembled, payload...)
+			if fin {
+				return msgOp, assembled, nil
+			}
+		default:
+			_ = c.CloseWithCode(CloseProtocolError, "unknown opcode")
+			return 0, nil, ErrProtocolViolation
+		}
+	}
+}
+
+func (c *Conn) readFrame() (fin bool, rsv byte, op byte, payload []byte, err error) {
+	if c.closed.Load() {
+		return false, 0, 0, nil, ErrClosed
+	}
+	var hdr [2]byte
+	if _, err := io.ReadFull(c.br, hdr[:]); err != nil {
+		return false, 0, 0, nil, err
+	}
+	fin = (hdr[0] & 0x80) != 0
+	rsv = (hdr[0] >> 4) & 0x07
+	op = hdr[0] & 0x0F
+	masked := (hdr[1] & 0x80) != 0
+	length := uint64(hdr[1] & 0x7F)
+
+	if c.isServer && !masked {
+		_ = c.CloseWithCode(CloseProtocolError, "client frames must be masked")
+		return false, 0, 0, nil, ErrProtocolViolation
+	}
+	if !c.isServer && masked {
+		_ = c.CloseWithCode(CloseProtocolError, "server frames must not be masked")
+		return false, 0, 0, nil, ErrProtocolViolation
+	}
+
+	switch length {
+	case 126:
+		var ext [2]byte
+		if _, err := io.ReadFull(c.br, ext[:]); err != nil {
+			return false, 0, 0, nil, err
+		}
+		length = uint64(binary.BigEndian.Uint16(ext[:]))
+	case 127:
+		var ext [8]byte
+		if _, err := io.ReadFull(c.br, ext[:]); err != nil {
+			return false, 0, 0, nil, err
+		}
+		length = binary.BigEndian.Uint64(ext[:])
+		if length&(1<<63) != 0 {
+			return false, 0, 0, nil, ErrProtocolViolation
+		}
+	}
+
+	maxLen := uint64(c.maxFrame)
+	if maxLen == 0 {
+		maxLen = DefaultMaxFrameBytes
+	}
+	if length > maxLen {
+		_ = c.CloseWithCode(CloseMessageTooBig, "frame exceeds 256 KiB")
+		return false, 0, 0, nil, ErrFrameTooLarge
+	}
+
+	var maskKey [4]byte
+	if masked {
+		if _, err := io.ReadFull(c.br, maskKey[:]); err != nil {
+			return false, 0, 0, nil, err
+		}
+	}
+
+	payload = make([]byte, int(length))
+	if length > 0 {
+		if _, err := io.ReadFull(c.br, payload); err != nil {
+			return false, 0, 0, nil, err
+		}
+		if masked {
+			for i := range payload {
+				payload[i] ^= maskKey[i&3]
+			}
+		}
+	}
+	return fin, rsv, op, payload, nil
+}
+
+// WriteText writes a complete RFC 6455 text frame.
+func (c *Conn) WriteText(payload []byte) error {
+	return c.writeFrame(true, OpText, payload)
+}
+
+// WriteBinary writes a complete RFC 6455 binary frame.
+func (c *Conn) WriteBinary(payload []byte) error {
+	return c.writeFrame(true, OpBinary, payload)
+}
+
+// WritePing sends an RFC 6455 Ping control frame (<= 125 bytes).
+func (c *Conn) WritePing(payload []byte) error {
+	if len(payload) > 125 {
+		return ErrFrameTooLarge
+	}
+	return c.writeFrame(true, OpPing, payload)
+}
+
+// WritePong sends an RFC 6455 Pong control frame (<= 125 bytes).
+func (c *Conn) WritePong(payload []byte) error {
+	if len(payload) > 125 {
+		return ErrFrameTooLarge
+	}
+	return c.writeFrame(true, OpPong, payload)
+}
+
+// WriteFragmentedText sends a text payload split across multiple RFC 6455 fragments of chunkSize bytes.
+func (c *Conn) WriteFragmentedText(payload []byte, chunkSize int) error {
+	if chunkSize <= 0 || len(payload) <= chunkSize {
+		return c.WriteText(payload)
+	}
+	first := true
+	for len(payload) > 0 {
+		n := chunkSize
+		if n > len(payload) {
+			n = len(payload)
+		}
+		chunk := payload[:n]
+		payload = payload[n:]
+		fin := len(payload) == 0
+		op := OpContinuation
+		if first {
+			op = OpText
+			first = false
+		}
+		if err := c.writeFrame(fin, op, chunk); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// CloseWithCode sends an RFC 6455 Close frame and closes the underlying connection.
+func (c *Conn) CloseWithCode(code uint16, reason string) error {
+	if c == nil {
+		return nil
+	}
+	err := c.writeCloseFrame(code, reason)
+	closeErr := c.Close()
+	if err != nil {
+		return err
+	}
+	return closeErr
+}
+
+// Close closes the underlying socket immediately without sending a close frame.
+func (c *Conn) Close() error {
+	if c == nil {
+		return nil
+	}
+	if !c.closed.Swap(true) {
+		return c.conn.Close()
+	}
+	return nil
+}
+
+func (c *Conn) writeCloseFrame(code uint16, reason string) error {
+	if c == nil || c.closed.Load() {
+		return ErrClosed
+	}
+	if len(reason) > 123 {
+		reason = reason[:123]
+	}
+	buf := make([]byte, 2+len(reason))
+	binary.BigEndian.PutUint16(buf[:2], code)
+	copy(buf[2:], reason)
+	return c.writeFrame(true, OpClose, buf)
+}
+
+func (c *Conn) writeFrame(fin bool, op byte, payload []byte) error {
+	if c == nil || c.closed.Load() {
+		return ErrClosed
+	}
+	if len(payload) > c.maxFrame && c.maxFrame > 0 {
+		return ErrFrameTooLarge
+	}
+
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if c.closed.Load() {
+		return ErrClosed
+	}
+
+	var hdr [14]byte
+	hdrLen := 2
+	if fin {
+		hdr[0] = 0x80 | (op & 0x0F)
+	} else {
+		hdr[0] = op & 0x0F
+	}
+
+	n := len(payload)
+	var maskBit byte
+	if !c.isServer {
+		maskBit = 0x80
+	}
+	switch {
+	case n < 126:
+		hdr[1] = maskBit | byte(n)
+	case n <= 0xFFFF:
+		hdr[1] = maskBit | 126
+		binary.BigEndian.PutUint16(hdr[2:4], uint16(n))
+		hdrLen = 4
+	default:
+		hdr[1] = maskBit | 127
+		binary.BigEndian.PutUint64(hdr[2:10], uint64(n))
+		hdrLen = 10
+	}
+
+	var maskKey [4]byte
+	if !c.isServer {
+		if _, err := rand.Read(maskKey[:]); err != nil {
+			return err
+		}
+		copy(hdr[hdrLen:hdrLen+4], maskKey[:])
+		hdrLen += 4
+	}
+
+	if c.isServer && n+hdrLen <= 4096 {
+		bufPtr := writeBufPool.Get().(*[]byte)
+		frame := *bufPtr
+		copy(frame[:hdrLen], hdr[:hdrLen])
+		copy(frame[hdrLen:hdrLen+n], payload)
+		err := writeAll(c.conn, frame[:hdrLen+n])
+		clear(frame[:hdrLen+n])
+		writeBufPool.Put(bufPtr)
+		return err
+	}
+
+	if err := writeAll(c.conn, hdr[:hdrLen]); err != nil {
+		return err
+	}
+	if n == 0 {
+		return nil
+	}
+	if c.isServer {
+		return writeAll(c.conn, payload)
+	}
+
+	masked := make([]byte, n)
+	for i := range payload {
+		masked[i] = payload[i] ^ maskKey[i&3]
+	}
+	err := writeAll(c.conn, masked)
+	clear(masked)
+	return err
+}
+
+func writeAll(w io.Writer, b []byte) error {
+	for len(b) > 0 {
+		n, err := w.Write(b)
+		if err != nil {
+			return err
+		}
+		b = b[n:]
+	}
+	return nil
+}
+
+func headerContainsToken(h http.Header, key, token string) bool {
+	for _, v := range h.Values(key) {
+		for _, part := range strings.Split(v, ",") {
+			if strings.EqualFold(strings.TrimSpace(part), token) {
+				return true
+			}
+		}
+	}
+	return false
+}

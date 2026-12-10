@@ -1,0 +1,6 @@
+coverage.out
+/ocpplint
+/ocppconform
+*.test
+dist/
+.DS_Store
