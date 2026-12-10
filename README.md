@@ -52,6 +52,7 @@ ocppconform --base-url https://api.ocpphook.dev --web-url https://ocpphook.dev -
 
 ## OCPP Protocol & Charger Guides (`ocpphook.dev/docs`)
 
+- [OCPPHook vs. SteVe, CitrineOS & Monta](https://ocpphook.dev/docs/ocpphook-vs-steve-citrineos-monta)
 - [OCPP-J `CALLERROR` Codes Explained (`FormationViolation` vs `FormatViolation`)](https://ocpphook.dev/docs/ocpp-callerror-codes-explained)
 - [ChargePointErrorCode & Hardware Vendor Fault Troubleshooting](https://ocpphook.dev/docs/charge-point-error-codes-troubleshooting)
 - [OCPP 1.6-J vs 2.0.1 JSON-RPC Framing & 1-In-Flight Mutex Rules](https://ocpphook.dev/docs/ocpp-1-6j-vs-2-0-1-json-rpc-framing)
@@ -59,6 +60,14 @@ ocppconform --base-url https://api.ocpphook.dev --web-url https://ocpphook.dev -
 - [Virtual EV Charger CLI Simulator for CI & Local Testing](https://ocpphook.dev/docs/virtual-ev-charger-simulator-cli)
 - [Wallbox Pulsar Plus / Commander OCPP 1.6-J Setup](https://ocpphook.dev/docs/wallbox-pulsar-ocpp-setup)
 - [Complete OCPP Docs Index](https://ocpphook.dev/docs) · [LLMs.txt](https://ocpphook.dev/llms.txt)
+
+## Free Local CLI (`ocpplint`) vs. Hosted CSMS Proxy (`ocpphook.dev`)
+
+| Capability | `ocpplint` (MIT CLI / MCP, `$0`) | `ocpphook.dev` Hosted Gateway |
+| --- | --- | --- |
+| Best for | Offline `.jsonl` trace linting, `sim` virtual charger CI tests, RFID redaction, vendor lookups & `ocpplint mcp` | Always-on public `wss://ws.ocpphook.dev/{tenant}/{cp_id}` termination for real EV chargers |
+| Charger Fleet & Downlink | Simulated chargers & offline trace normalization | Managed OCPP 1.6-J/2.0.1 WebSocket proxy, edge Heartbeat absorption, serialized 1-in-flight `CALL` queue, HMAC webhooks & `Authorize` callouts |
+| Pricing & OEM Rights | `$0` (MIT open source) | `$0/mo` Sandbox (2 chargers); `$19/mo` Starter (15 chargers + `$1.50`/extra); `$89/mo` Network (100 chargers + `$1.00`/extra); `$249/mo` Scale (400 chargers + `$0.60`/extra); `$0` OEM royalties |
 
 ## Exit Codes
 
