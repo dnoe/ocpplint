@@ -269,3 +269,63 @@ func TestRedactSaltJSONNormalizeJSONLAndMCPPingNotification(t *testing.T) {
 		t.Fatalf("expected single ping response and silent notification, got:\n%s", out.String())
 	}
 }
+
+func TestSimOfflineBurstBeforeUnplugAnd201FaultNotifyEvent(t *testing.T) {
+	var mu sync.Mutex
+	var actions []string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := ws.Upgrade(w, r, []string{"ocpp2.0.1"})
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		for {
+			raw, err := c.ReadText()
+			if err != nil {
+				return
+			}
+			msg, err := rpc.ParseMessage(raw)
+			if err != nil || msg.TypeID != rpc.MessageTypeCall {
+				continue
+			}
+			mu.Lock()
+			actions = append(actions, msg.Action)
+			mu.Unlock()
+			var reply []byte
+			switch msg.Action {
+			case "BootNotification":
+				reply, _ = rpc.BuildCallResult(msg.UniqueID, map[string]any{"status": "Accepted", "currentTime": "2026-12-10T10:00:00Z", "interval": 300})
+			case "Authorize":
+				reply, _ = rpc.BuildCallResult(msg.UniqueID, map[string]any{"idTokenInfo": map[string]any{"status": "Accepted"}})
+			default:
+				reply, _ = rpc.BuildCallResult(msg.UniqueID, map[string]any{})
+			}
+			_ = c.WriteText(reply)
+		}
+	}))
+	defer srv.Close()
+
+	var out, errBuf bytes.Buffer
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/sim-01"
+	code := run([]string{
+		"sim",
+		"--target", wsURL,
+		"--proto", "2.0.1",
+		"--flow", "boot,auth:TAG1,charge:16A:5m,unplug",
+		"--offline-burst", "2",
+		"--fault", "HighTemperature",
+	}, nil, &out, &errBuf, http.DefaultClient)
+	if code != 0 {
+		t.Fatalf("sim failed code=%d: %s", code, errBuf.String())
+	}
+
+	mu.Lock()
+	gotActions := append([]string(nil), actions...)
+	mu.Unlock()
+	joined := strings.Join(gotActions, ",")
+	// We expect 2 offline-burst TransactionEvent(Updated) calls before unplug TransactionEvent(Ended)+Available, then Faulted+NotifyEvent.
+	if !strings.Contains(joined, "TransactionEvent,TransactionEvent,TransactionEvent,StatusNotification,StatusNotification,NotifyEvent") {
+		t.Fatalf("unexpected 2.0.1 sim action sequence: %s", joined)
+	}
+}

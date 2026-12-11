@@ -1,6 +1,7 @@
 package state
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/dnoe/ocpplint/pkg/rpc"
@@ -116,6 +117,44 @@ func TestVersionSpecificEnumsCallErrorsFullDuplexAndUnansweredWarn(t *testing.T)
 	for _, want := range []string{"ERR_MISSING_REQUIRED_FIELD", "ERR_INVALID_STATUS", "ERR_INVALID_CALLERROR_CODE"} {
 		if !seen[want] {
 			t.Fatalf("missing %s in %+v", want, repBad201.Diagnostics)
+		}
+	}
+}
+
+func TestLintQuirkCountAutoDetectHeartbeatAndChargingProfileValidation(t *testing.T) {
+	// 1. Quirks counted once (1 coerced_null_payload), leading Heartbeat does not lock --proto auto to 1.6 before 2.0.1 TransactionEvent.
+	trace := `[2,"hb1","Heartbeat",null]
+[3,"hb1",{"currentTime":"2026-12-10T10:00:00Z"}]
+[2,"tx1","TransactionEvent",{"eventType":"Started","timestamp":"2026-12-10T10:00:01Z","evse":{"id":1,"connectorId":1},"transactionInfo":{"transactionId":"tx-auto"}}]
+[3,"tx1",{}]
+`
+	rep := LintJSONL([]byte(trace), rpc.VersionUnknown)
+	if !rep.OK {
+		t.Fatalf("expected valid trace, got %+v", rep)
+	}
+	if rep.Protocol != rpc.Version201 {
+		t.Fatalf("Protocol = %q, want 2.0.1", rep.Protocol)
+	}
+	if rep.QuirksCount != 1 {
+		t.Fatalf("QuirksCount = %d, want 1 (no double count)", rep.QuirksCount)
+	}
+
+	// 2. SetChargingProfile rejects omitted startPeriod, invalid numberPhases, and ChargingStationExternalConstraints with evseId!=0.
+	badProfiles := `[2,"cp1","SetChargingProfile",{"evseId":1,"chargingProfile":{"id":1,"stackLevel":0,"chargingProfilePurpose":"ChargingStationExternalConstraints","chargingProfileKind":"Relative","chargingSchedule":[{"chargingRateUnit":"A","chargingSchedulePeriod":[{"limit":16,"numberPhases":5}]}]}}]
+[3,"cp1",{"status":"Accepted"}]
+`
+	repProf := LintJSONL([]byte(badProfiles), rpc.Version201)
+	if repProf.OK {
+		t.Fatalf("expected invalid SetChargingProfile trace to fail")
+	}
+	var msgs []string
+	for _, d := range repProf.Diagnostics {
+		msgs = append(msgs, d.Message)
+	}
+	joined := strings.Join(msgs, " | ")
+	for _, substr := range []string{"ChargingStationExternalConstraints requires connectorId/evseId == 0", "startPeriod is required", "numberPhases"} {
+		if !strings.Contains(joined, substr) {
+			t.Fatalf("expected diagnostic containing %q, got %q", substr, joined)
 		}
 	}
 }

@@ -53,3 +53,21 @@ func TestRedactAuthKeyBasicAuthAdditionalTokenVINAndSalt(t *testing.T) {
 		t.Fatalf("expected deterministic output for RedactTraceWithSalt")
 	}
 }
+
+func TestRedactNotifyReportAPNPasswordAndURLCredentials(t *testing.T) {
+	in := `[2,"nr1","NotifyReport",{"requestId":1,"generatedAt":"2026-12-10T10:00:00Z","seqNo":0,"reportData":[{"component":{"name":"SecurityCtrlr"},"variable":{"name":"BasicAuthPassword"},"variableAttribute":[{"type":"Actual","value":"ultra-secret-basic-pw"}]}]}]
+[2,"np1","SetNetworkProfile",{"configurationSlot":1,"connectionData":{"ocppCsmsUrl":"wss://cp01:ws-pass@csms.example.com/ocpp","apn":{"apn":"ev.apn","apnPassword":"apn-secret-pw"}}}]
+[2,"fw1","UpdateFirmware",{"location":"ftp://fwuser:ftp-secret-pw@fw.example.com/image.bin","retrieveDate":"2026-12-10T10:00:00Z"}]
+`
+	out := string(RedactTrace([]byte(in)))
+	for _, forbidden := range []string{"ultra-secret-basic-pw", "ws-pass", "apn-secret-pw", "ftp-secret-pw"} {
+		if strings.Contains(out, forbidden) {
+			t.Fatalf("redacted output leaked %q:\n%s", forbidden, out)
+		}
+	}
+	for _, preserved := range []string{"nr1", "np1", "fw1", "wss://cp01:[REDACTED]@csms.example.com/ocpp", "ftp://fwuser:[REDACTED]@fw.example.com/image.bin"} {
+		if !strings.Contains(out, preserved) {
+			t.Fatalf("expected %q in redacted output:\n%s", preserved, out)
+		}
+	}
+}

@@ -837,7 +837,7 @@ func applyMeterValues(mvList []meterValueRaw, m *Metrics, nf *NormalizedFrame, t
 				if unit == "" {
 					unit = "%"
 				}
-				if v, err := ConvertSoCBasisPoints(valStr, unit); err == nil {
+				if v, err := ConvertSoCBasisPointsWithMultiplier(valStr, unit, multiplier); err == nil {
 					m.HasSoC = true
 					m.SoCBp = v
 					m.SoCPct = FormatScaled(v, 2)
@@ -846,7 +846,7 @@ func applyMeterValues(mvList []meterValueRaw, m *Metrics, nf *NormalizedFrame, t
 				if unit == "" {
 					unit = "Celsius"
 				}
-				if v, err := ConvertTempCx100(valStr, unit); err == nil {
+				if v, err := ConvertTempCx100WithMultiplier(valStr, unit, multiplier); err == nil {
 					m.HasTemp = true
 					m.TempCX100 = v
 				}
@@ -1135,9 +1135,15 @@ func ConvertFrequencyMillihertzWithMultiplier(valStr, unit string, multiplier in
 
 // ConvertSoCBasisPoints converts percentage (%) to basis points (0..10000).
 func ConvertSoCBasisPoints(valStr, unit string) (int64, error) {
+	return ConvertSoCBasisPointsWithMultiplier(valStr, unit, 0)
+}
+
+// ConvertSoCBasisPointsWithMultiplier converts percentage (%) scaled by 10^multiplier
+// (clamped to [-9, 9]) to basis points (0..10000).
+func ConvertSoCBasisPointsWithMultiplier(valStr, unit string, multiplier int) (int64, error) {
 	switch strings.ToLower(strings.TrimSpace(unit)) {
 	case "", "%", "percent":
-		return ParseDecimalScaled(valStr, 2)
+		return parseDecimalWithScale(valStr, 2+clampMultiplier(multiplier))
 	default:
 		return 0, fmt.Errorf("unsupported SoC unit %q", unit)
 	}
@@ -1145,17 +1151,24 @@ func ConvertSoCBasisPoints(valStr, unit string) (int64, error) {
 
 // ConvertTempCx100 converts Celsius, Kelvin, or Fahrenheit to int64 centi-degrees Celsius.
 func ConvertTempCx100(valStr, unit string) (int64, error) {
+	return ConvertTempCx100WithMultiplier(valStr, unit, 0)
+}
+
+// ConvertTempCx100WithMultiplier converts Celsius, Kelvin, or Fahrenheit scaled by 10^multiplier
+// (clamped to [-9, 9]) to int64 centi-degrees Celsius.
+func ConvertTempCx100WithMultiplier(valStr, unit string, multiplier int) (int64, error) {
+	scale := 2 + clampMultiplier(multiplier)
 	switch strings.ToLower(strings.TrimSpace(unit)) {
-	case "", "c", "celsius", "°c":
-		return ParseDecimalScaled(valStr, 2)
+	case "", "c", "celsius", "celcius", "°c":
+		return parseDecimalWithScale(valStr, scale)
 	case "k", "kelvin":
-		kx100, err := ParseDecimalScaled(valStr, 2)
+		kx100, err := parseDecimalWithScale(valStr, scale)
 		if err != nil {
 			return 0, err
 		}
 		return kx100 - 27315, nil
 	case "f", "fahrenheit", "°f":
-		fx100, err := ParseDecimalScaled(valStr, 2)
+		fx100, err := parseDecimalWithScale(valStr, scale)
 		if err != nil {
 			return 0, err
 		}

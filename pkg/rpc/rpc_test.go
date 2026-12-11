@@ -322,3 +322,21 @@ func TestApplyMeterValuesRegisterPhaseContextOrderingAndIntervalSum(t *testing.T
 		t.Fatalf("Interval sum SessionEnergyWh = %d (has=%v), want 1500", nfInterval.Metrics.SessionEnergyWh, nfInterval.Metrics.HasSessionEnergy)
 	}
 }
+
+func TestSoCAndTemperatureMultiplierAndCelciusSpelling(t *testing.T) {
+	raw := []byte(`[2,"m2","TransactionEvent",{"eventType":"Updated","timestamp":"2026-12-10T10:00:00Z","evse":{"id":1,"connectorId":1},"transactionInfo":{"transactionId":"tx-temp"},"meterValue":[{"timestamp":"2026-12-10T10:00:00Z","sampledValue":[{"value":"725","measurand":"SoC","unitOfMeasure":{"unit":"Percent","multiplier":-1}},{"value":"254","measurand":"Temperature","unitOfMeasure":{"unit":"Celcius","multiplier":-1}}]}]}]`)
+	msg, err := ParseMessage(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nf, err := NormalizeCall(Version201, msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !nf.Metrics.HasSoC || nf.Metrics.SoCBp != 7250 || nf.Metrics.SoCPct != "72.50" {
+		t.Fatalf("SoC with multiplier=-1 got bp=%d pct=%q, want 7250 / 72.50", nf.Metrics.SoCBp, nf.Metrics.SoCPct)
+	}
+	if !nf.Metrics.HasTemp || nf.Metrics.TempCX100 != 2540 {
+		t.Fatalf("Temperature Celcius with multiplier=-1 got %d, want 2540", nf.Metrics.TempCX100)
+	}
+}

@@ -81,17 +81,22 @@ var writeBufPool = sync.Pool{
 	},
 }
 
+const maxFragDuration = 15 * time.Second
+
 // Conn represents an RFC 6455 WebSocket connection (server or client).
 type Conn struct {
 	conn         net.Conn
 	br           *bufio.Reader
+	brRef        atomic.Int32
 	pooledReader bool
 	isServer     bool
 	subprotocol  string
 	maxFrame     int
+	fragTimeout  time.Duration
 
-	writeMu sync.Mutex
-	closed  atomic.Bool
+	dataWriteMu sync.Mutex
+	writeMu     sync.Mutex
+	closed      atomic.Bool
 
 	cbMu           sync.RWMutex
 	onPing         func([]byte)
@@ -199,7 +204,7 @@ func Upgrade(w http.ResponseWriter, r *http.Request, subprotocols []string) (*Co
 		_ = netConn.Close()
 		return nil, fmt.Errorf("ws: write 101 response: %w", err)
 	}
-	_ = netConn.SetWriteDeadline(time.Time{})
+	_ = netConn.SetDeadline(time.Time{})
 
 	var br *bufio.Reader
 	pooled := false
@@ -211,14 +216,16 @@ func Upgrade(w http.ResponseWriter, r *http.Request, subprotocols []string) (*Co
 		pooled = true
 	}
 
-	return &Conn{
+	c := &Conn{
 		conn:         netConn,
 		br:           br,
 		pooledReader: pooled,
 		isServer:     true,
 		subprotocol:  proto,
 		maxFrame:     DefaultMaxFrameBytes,
-	}, nil
+	}
+	c.brRef.Store(1)
+	return c, nil
 }
 
 // Dial connects to a ws:// or wss:// endpoint and performs an RFC 6455 client handshake.
@@ -413,14 +420,16 @@ func Dial(ctx context.Context, rawURL string, opts DialOptions) (*Conn, error) {
 	if maxFrame <= 0 {
 		maxFrame = DefaultMaxFrameBytes
 	}
-	return &Conn{
+	c := &Conn{
 		conn:         netConn,
 		br:           br,
 		pooledReader: true,
 		isServer:     false,
 		subprotocol:  subproto,
 		maxFrame:     maxFrame,
-	}, nil
+	}
+	c.brRef.Store(1)
+	return c, nil
 }
 
 // Subprotocol returns the negotiated WebSocket subprotocol (e.g. "ocpp2.0.1" or "ocpp1.6").
@@ -516,11 +525,35 @@ func (c *Conn) ReadMessage() (byte, []byte, error) {
 	var msgOp byte
 	var assembled []byte
 	inFrag := false
+	var fragStart time.Time
+	fragLimit := c.fragTimeout
+	if fragLimit <= 0 {
+		fragLimit = maxFragDuration
+	}
 
 	for {
+		if inFrag {
+			rem := fragLimit - time.Since(fragStart)
+			if rem <= 0 {
+				_ = c.CloseWithCode(CloseProtocolError, "fragmented message timeout")
+				return 0, nil, ErrProtocolViolation
+			}
+			_ = c.conn.SetReadDeadline(fragStart.Add(fragLimit))
+		}
 		fin, rsv, op, payload, err := c.readFrame()
 		if err != nil {
+			if inFrag && time.Since(fragStart) >= fragLimit {
+				var ne net.Error
+				if errors.As(err, &ne) && ne.Timeout() {
+					_ = c.CloseWithCode(CloseProtocolError, "fragmented message timeout")
+					return 0, nil, ErrProtocolViolation
+				}
+			}
 			return 0, nil, err
+		}
+		if inFrag && time.Since(fragStart) > fragLimit {
+			_ = c.CloseWithCode(CloseProtocolError, "fragmented message timeout")
+			return 0, nil, ErrProtocolViolation
 		}
 		if rsv != 0 {
 			_ = c.CloseWithCode(CloseProtocolError, "reserved bits unsupported")
@@ -593,6 +626,7 @@ func (c *Conn) ReadMessage() (byte, []byte, error) {
 			}
 			msgOp = op
 			inFrag = true
+			fragStart = time.Now()
 			assembled = append(assembled[:0], payload...)
 			if len(assembled) > c.maxFrame {
 				_ = c.CloseWithCode(CloseMessageTooBig, "message too big")
@@ -636,12 +670,46 @@ func isValidWireCloseCode(code uint16) bool {
 	return true
 }
 
+func (c *Conn) acquireReader() *bufio.Reader {
+	if !c.pooledReader {
+		if c.closed.Load() {
+			return nil
+		}
+		return c.br
+	}
+	for {
+		n := c.brRef.Load()
+		if n <= 0 {
+			return nil
+		}
+		if c.brRef.CompareAndSwap(n, n+1) {
+			return c.br
+		}
+	}
+}
+
+func (c *Conn) releaseReader() {
+	if !c.pooledReader {
+		return
+	}
+	if c.brRef.Add(-1) == 0 && c.br != nil {
+		c.br.Reset(nil)
+		readerPool.Put(c.br)
+		c.br = nil
+	}
+}
+
 func (c *Conn) readFrame() (fin bool, rsv byte, op byte, payload []byte, err error) {
 	if c.closed.Load() {
 		return false, 0, 0, nil, ErrClosed
 	}
+	br := c.acquireReader()
+	if br == nil {
+		return false, 0, 0, nil, ErrClosed
+	}
+	defer c.releaseReader()
 	var hdr [2]byte
-	if _, err := io.ReadFull(c.br, hdr[:]); err != nil {
+	if _, err := io.ReadFull(br, hdr[:]); err != nil {
 		return false, 0, 0, nil, err
 	}
 
@@ -671,7 +739,7 @@ func (c *Conn) readFrame() (fin bool, rsv byte, op byte, payload []byte, err err
 	switch length {
 	case 126:
 		var ext [2]byte
-		if _, err := io.ReadFull(c.br, ext[:]); err != nil {
+		if _, err := io.ReadFull(br, ext[:]); err != nil {
 			return false, 0, 0, nil, err
 		}
 		length = uint64(binary.BigEndian.Uint16(ext[:]))
@@ -681,7 +749,7 @@ func (c *Conn) readFrame() (fin bool, rsv byte, op byte, payload []byte, err err
 		}
 	case 127:
 		var ext [8]byte
-		if _, err := io.ReadFull(c.br, ext[:]); err != nil {
+		if _, err := io.ReadFull(br, ext[:]); err != nil {
 			return false, 0, 0, nil, err
 		}
 		length = binary.BigEndian.Uint64(ext[:])
@@ -706,14 +774,14 @@ func (c *Conn) readFrame() (fin bool, rsv byte, op byte, payload []byte, err err
 
 	var maskKey [4]byte
 	if masked {
-		if _, err := io.ReadFull(c.br, maskKey[:]); err != nil {
+		if _, err := io.ReadFull(br, maskKey[:]); err != nil {
 			return false, 0, 0, nil, err
 		}
 	}
 
 	if length > 0 {
 		var scratch [4096]byte
-		lr := io.LimitReader(c.br, int64(length))
+		lr := io.LimitReader(br, int64(length))
 		var offset uint64
 		for offset < length {
 			toRead := len(scratch)
@@ -741,11 +809,15 @@ func (c *Conn) readFrame() (fin bool, rsv byte, op byte, payload []byte, err err
 
 // WriteText writes a complete RFC 6455 text frame.
 func (c *Conn) WriteText(payload []byte) error {
+	c.dataWriteMu.Lock()
+	defer c.dataWriteMu.Unlock()
 	return c.writeFrame(true, OpText, payload)
 }
 
 // WriteBinary writes a complete RFC 6455 binary frame.
 func (c *Conn) WriteBinary(payload []byte) error {
+	c.dataWriteMu.Lock()
+	defer c.dataWriteMu.Unlock()
 	return c.writeFrame(true, OpBinary, payload)
 }
 
@@ -767,8 +839,10 @@ func (c *Conn) WritePong(payload []byte) error {
 
 // WriteFragmentedText sends a text payload split across multiple RFC 6455 fragments of chunkSize bytes.
 func (c *Conn) WriteFragmentedText(payload []byte, chunkSize int) error {
+	c.dataWriteMu.Lock()
+	defer c.dataWriteMu.Unlock()
 	if chunkSize <= 0 || len(payload) <= chunkSize {
-		return c.WriteText(payload)
+		return c.writeFrame(true, OpText, payload)
 	}
 	first := true
 	for len(payload) > 0 {
@@ -810,18 +884,30 @@ func (c *Conn) Close() error {
 		return nil
 	}
 	if !c.closed.Swap(true) {
-		return c.conn.Close()
+		err := c.conn.Close()
+		c.releaseReader()
+		return err
 	}
 	return nil
+}
+
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	end := maxBytes
+	for end > 0 && !utf8.RuneStart(s[end]) {
+		end--
+	}
+	return s[:end]
 }
 
 func (c *Conn) writeCloseFrame(code uint16, reason string) error {
 	if c == nil || c.closed.Load() {
 		return ErrClosed
 	}
-	if len(reason) > 123 {
-		reason = reason[:123]
-	}
+	reason = strings.ToValidUTF8(reason, "")
+	reason = truncateUTF8Bytes(reason, 123)
 	buf := make([]byte, 2+len(reason))
 	binary.BigEndian.PutUint16(buf[:2], code)
 	copy(buf[2:], reason)

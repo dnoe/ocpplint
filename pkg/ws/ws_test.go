@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func TestUpgradeAndDialSubprotocolsAndAuth(t *testing.T) {
@@ -483,5 +484,83 @@ func TestFrameRateCheckerCoversPingAndTruncatedHeaderNoOOM(t *testing.T) {
 	}
 	if allocs > 5 {
 		t.Fatalf("unexpected allocations on truncated 256 KiB header: %v", allocs)
+	}
+}
+
+func TestWSConcurrentFragmentedWritesCloseUTF8DeadlineAndFragTimeout(t *testing.T) {
+	// 1. Concurrent WriteFragmentedText and WriteText must never interleave continuation frames.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := Upgrade(w, r, []string{"ocpp1.6"})
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_ = c.WriteFragmentedText(bytes.Repeat([]byte("A"), 200), 17)
+		}()
+		go func() {
+			defer wg.Done()
+			_ = c.WriteText([]byte("SINGLE_TEXT_FRAME"))
+		}()
+		wg.Wait()
+		time.Sleep(50 * time.Millisecond)
+	}))
+	defer srv.Close()
+
+	// Verify Upgrade clears pre-existing read deadline if any was set before handshake, and concurrent reads succeed.
+	c, err := Dial(context.Background(), "ws"+strings.TrimPrefix(srv.URL, "http"), DialOptions{Subprotocols: []string{"ocpp1.6"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	seen := map[string]bool{}
+	for i := 0; i < 2; i++ {
+		msg, err := c.ReadText()
+		if err != nil {
+			t.Fatalf("ReadText[%d] failed: %v", i, err)
+		}
+		seen[string(msg)] = true
+	}
+	if !seen[string(bytes.Repeat([]byte("A"), 200))] || !seen["SINGLE_TEXT_FRAME"] {
+		t.Fatalf("fragmented and concurrent write interleaved/corrupted: %v", seen)
+	}
+
+	// 2. Rune-safe Close reason truncation across multi-byte UTF-8 boundary.
+	longUTF8 := strings.Repeat("a", 121) + "😀😀" // byte 121..124 is 4-byte emoji
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+	sc := &Conn{conn: c1, br: bufio.NewReader(c1), isServer: true, maxFrame: DefaultMaxFrameBytes}
+	cc := &Conn{conn: c2, br: bufio.NewReader(c2), isServer: false, maxFrame: DefaultMaxFrameBytes}
+	go func() {
+		_ = sc.CloseWithCode(CloseNormalClosure, longUTF8)
+	}()
+	_, _, rerr := cc.ReadMessage()
+	var ce *CloseError
+	if !errors.As(rerr, &ce) {
+		t.Fatalf("expected CloseError, got %v", rerr)
+	}
+	if len(ce.Reason) > 123 || !utf8.ValidString(ce.Reason) {
+		t.Fatalf("close reason invalid UTF-8 or >123 bytes: len=%d valid=%v", len(ce.Reason), utf8.ValidString(ce.Reason))
+	}
+
+	// 3. Stalled fragmented message exceeds fragTimeout -> CloseProtocolError.
+	p1, p2 := net.Pipe()
+	defer p1.Close()
+	defer p2.Close()
+	readerConn := &Conn{conn: p1, br: bufio.NewReader(p1), isServer: true, maxFrame: DefaultMaxFrameBytes, fragTimeout: 40 * time.Millisecond}
+	go func() {
+		// FIN=false, OpText, masked=1
+		_, _ = p2.Write(maskedRawClientFrame(false, OpText, []byte("part1"), 0))
+		time.Sleep(150 * time.Millisecond)
+		_ = p2.Close()
+	}()
+	_, _, ferr := readerConn.ReadMessage()
+	if !errors.Is(ferr, ErrProtocolViolation) {
+		t.Fatalf("expected ErrProtocolViolation on fragmented timeout, got %v", ferr)
 	}
 }

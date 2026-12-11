@@ -453,10 +453,70 @@ func cmdSim(args []string, stdout, stderr io.Writer) int {
 
 	steps := strings.Split(*flow, ",")
 	seqNo := 1
+	emitOfflineBurst := func() int {
+		if *offlineBurst <= 0 {
+			return 0
+		}
+		baseTs := time.Now().UTC().Add(-time.Duration(*offlineBurst) * time.Minute)
+		for i := 0; i < *offlineBurst; i++ {
+			st.registerWh += 100
+			ts := baseTs.Add(time.Duration(i) * time.Minute).Format(time.RFC3339)
+			if ver == rpc.Version201 {
+				if _, err := callCSMS("TransactionEvent", map[string]any{
+					"eventType":     "Updated",
+					"timestamp":     ts,
+					"triggerReason": "MeterValuePeriodic",
+					"seqNo":         seqNo,
+					"offline":       true,
+					"evse":          map[string]any{"id": st.evseID, "connectorId": 1},
+					"transactionInfo": map[string]any{
+						"transactionId": st.activeTxID,
+						"chargingState": "Charging",
+					},
+					"meterValue": []map[string]any{{
+						"timestamp": ts,
+						"sampledValue": []map[string]any{{
+							"value":         st.registerWh,
+							"measurand":     "Energy.Active.Import.Register",
+							"unitOfMeasure": map[string]any{"unit": "Wh"},
+						}},
+					}},
+				}); err != nil {
+					fmt.Fprintf(stderr, "offline burst error: %v\n", err)
+					return 1
+				}
+				seqNo++
+			} else {
+				if _, err := callCSMS("MeterValues", map[string]any{
+					"connectorId":   st.evseID,
+					"transactionId": st.activeTxNum,
+					"meterValue": []map[string]any{{
+						"timestamp": ts,
+						"sampledValue": []map[string]any{{
+							"value":     strconv.FormatInt(st.registerWh, 10),
+							"measurand": "Energy.Active.Import.Register",
+							"unit":      "Wh",
+						}},
+					}},
+				}); err != nil {
+					fmt.Fprintf(stderr, "offline burst error: %v\n", err)
+					return 1
+				}
+			}
+		}
+		return 0
+	}
+	burstSent := false
 	for _, rawStep := range steps {
 		step := strings.TrimSpace(rawStep)
 		if step == "" {
 			continue
+		}
+		if step == "unplug" && !burstSent && *offlineBurst > 0 {
+			if code := emitOfflineBurst(); code != 0 {
+				return code
+			}
+			burstSent = true
 		}
 		switch {
 		case step == "boot":
@@ -633,60 +693,39 @@ func cmdSim(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
+	if !burstSent && *offlineBurst > 0 {
+		if code := emitOfflineBurst(); code != 0 {
+			return code
+		}
+	}
+
 	if *fault != "" {
 		if err := sendStatus(callCSMS, ver, st.evseID, "Faulted", *fault); err != nil {
 			fmt.Fprintf(stderr, "fault injection error: %v\n", err)
 			return 1
 		}
-	}
-
-	if *offlineBurst > 0 {
-		baseTs := time.Now().UTC().Add(-time.Duration(*offlineBurst) * time.Minute)
-		for i := 0; i < *offlineBurst; i++ {
-			st.registerWh += 100
-			ts := baseTs.Add(time.Duration(i) * time.Minute).Format(time.RFC3339)
-			if ver == rpc.Version201 {
-				if _, err := callCSMS("TransactionEvent", map[string]any{
-					"eventType":     "Updated",
-					"timestamp":     ts,
-					"triggerReason": "MeterValuePeriodic",
-					"seqNo":         seqNo,
-					"offline":       true,
-					"evse":          map[string]any{"id": st.evseID, "connectorId": 1},
-					"transactionInfo": map[string]any{
-						"transactionId": st.activeTxID,
-						"chargingState": "Charging",
+		if ver == rpc.Version201 {
+			if _, err := callCSMS("NotifyEvent", map[string]any{
+				"generatedAt": time.Now().UTC().Format(time.RFC3339),
+				"seqNo":       seqNo,
+				"eventData": []map[string]any{{
+					"eventId":               1,
+					"timestamp":             time.Now().UTC().Format(time.RFC3339),
+					"trigger":               "Alerting",
+					"actualValue":           *fault,
+					"eventNotificationType": "HardWiredNotification",
+					"cleared":               false,
+					"component": map[string]any{
+						"name": "EVSE",
+						"evse": map[string]any{"id": st.evseID},
 					},
-					"meterValue": []map[string]any{{
-						"timestamp": ts,
-						"sampledValue": []map[string]any{{
-							"value":         st.registerWh,
-							"measurand":     "Energy.Active.Import.Register",
-							"unitOfMeasure": map[string]any{"unit": "Wh"},
-						}},
-					}},
-				}); err != nil {
-					fmt.Fprintf(stderr, "offline burst error: %v\n", err)
-					return 1
-				}
-				seqNo++
-			} else {
-				if _, err := callCSMS("MeterValues", map[string]any{
-					"connectorId":   st.evseID,
-					"transactionId": st.activeTxNum,
-					"meterValue": []map[string]any{{
-						"timestamp": ts,
-						"sampledValue": []map[string]any{{
-							"value":     strconv.FormatInt(st.registerWh, 10),
-							"measurand": "Energy.Active.Import.Register",
-							"unit":      "Wh",
-						}},
-					}},
-				}); err != nil {
-					fmt.Fprintf(stderr, "offline burst error: %v\n", err)
-					return 1
-				}
+					"variable": map[string]any{"name": "Problem"},
+				}},
+			}); err != nil {
+				fmt.Fprintf(stderr, "fault notify event error: %v\n", err)
+				return 1
 			}
+			seqNo++
 		}
 	}
 

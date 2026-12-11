@@ -160,9 +160,13 @@ func (l *Linter) FeedLine(lineNo int, line []byte) {
 			l.txConn[nf.TransactionID] = fmt.Sprintf("evse:%d:conn:%d", nf.EVSEID, nf.ConnectorID)
 		}
 		if l.detectedVer == rpc.VersionUnknown {
-			l.detectedVer = nf.OCPPVersion
+			if det := detectExplicitVersion(msg.Action, msg.Payload); det != rpc.VersionUnknown {
+				l.detectedVer = det
+			}
 		}
-		l.quirksCount += len(nf.QuirksRepaired)
+		if delta := len(nf.QuirksRepaired) - len(msg.QuirksRepaired); delta > 0 {
+			l.quirksCount += delta
+		}
 
 		if msg.Action == "BootNotification" {
 			l.checkBootNotification(lineNo, nf.OCPPVersion, msg.Payload)
@@ -451,15 +455,17 @@ func (l *Linter) checkChargingProfile(lineNo int, rawPayload json.RawMessage) {
 		ChargingSchedule       *struct {
 			ChargingRateUnit       string `json:"chargingRateUnit"`
 			ChargingSchedulePeriod []struct {
-				StartPeriod int64       `json:"startPeriod"`
-				Limit       json.Number `json:"limit"`
+				StartPeriod  *int64      `json:"startPeriod"`
+				Limit        json.Number `json:"limit"`
+				NumberPhases *int        `json:"numberPhases"`
 			} `json:"chargingSchedulePeriod"`
 		} `json:"chargingSchedule"`
 		ChargingScheduleList []struct {
 			ChargingRateUnit       string `json:"chargingRateUnit"`
 			ChargingSchedulePeriod []struct {
-				StartPeriod int64       `json:"startPeriod"`
-				Limit       json.Number `json:"limit"`
+				StartPeriod  *int64      `json:"startPeriod"`
+				Limit        json.Number `json:"limit"`
+				NumberPhases *int        `json:"numberPhases"`
 			} `json:"chargingSchedulePeriod"`
 		} `json:"chargingScheduleList"` // fallback
 	}
@@ -475,8 +481,9 @@ func (l *Linter) checkChargingProfile(lineNo int, rawPayload json.RawMessage) {
 		ChargingSchedule       []struct {
 			ChargingRateUnit       string `json:"chargingRateUnit"`
 			ChargingSchedulePeriod []struct {
-				StartPeriod int64       `json:"startPeriod"`
-				Limit       json.Number `json:"limit"`
+				StartPeriod  *int64      `json:"startPeriod"`
+				Limit        json.Number `json:"limit"`
+				NumberPhases *int        `json:"numberPhases"`
 			} `json:"chargingSchedulePeriod"`
 		} `json:"chargingSchedule"`
 	}
@@ -513,7 +520,7 @@ func (l *Linter) validateProfileMeta(lineNo int, hasTargetID bool, targetID int,
 		if !hasNonEmptyRawID(txIDRaw) {
 			l.addDiag(lineNo, "error", "ERR_INVALID_CHARGING_PROFILE", "TxProfile requires transactionId")
 		}
-	case "ChargePointMaxProfile", "ChargingStationMaxProfile":
+	case "ChargePointMaxProfile", "ChargingStationMaxProfile", "ChargingStationExternalConstraints":
 		if !hasTargetID || targetID != 0 {
 			l.addDiag(lineNo, "error", "ERR_INVALID_CHARGING_PROFILE", fmt.Sprintf("%s requires connectorId/evseId == 0", purpose))
 		}
@@ -529,17 +536,23 @@ func hasNonEmptyRawID(raw json.RawMessage) bool {
 }
 
 type schedPeriod struct {
-	StartPeriod int64
-	Limit       json.Number
+	StartPeriod  *int64
+	Limit        json.Number
+	NumberPhases *int
 }
 
 func toPeriods(in []struct {
-	StartPeriod int64       `json:"startPeriod"`
-	Limit       json.Number `json:"limit"`
+	StartPeriod  *int64      `json:"startPeriod"`
+	Limit        json.Number `json:"limit"`
+	NumberPhases *int        `json:"numberPhases"`
 }) []schedPeriod {
 	out := make([]schedPeriod, len(in))
 	for i := range in {
-		out[i] = schedPeriod{StartPeriod: in[i].StartPeriod, Limit: in[i].Limit}
+		out[i] = schedPeriod{
+			StartPeriod:  in[i].StartPeriod,
+			Limit:        in[i].Limit,
+			NumberPhases: in[i].NumberPhases,
+		}
 	}
 	return out
 }
@@ -565,15 +578,22 @@ func (l *Linter) validateProfileFields(lineNo int, stackLevel *int, purpose, kin
 		l.addDiag(lineNo, "error", "ERR_INVALID_CHARGING_PROFILE", "chargingSchedulePeriod must not be empty")
 		return
 	}
-	if periods[0].StartPeriod != 0 {
-		l.addDiag(lineNo, "error", "ERR_INVALID_CHARGING_PROFILE", "first chargingSchedulePeriod must have startPeriod == 0")
-	}
 	prev := int64(-1)
 	for i, per := range periods {
-		if per.StartPeriod <= prev {
-			l.addDiag(lineNo, "error", "ERR_INVALID_CHARGING_PROFILE", fmt.Sprintf("period[%d].startPeriod (%d) must be strictly increasing", i, per.StartPeriod))
+		if per.StartPeriod == nil {
+			l.addDiag(lineNo, "error", "ERR_INVALID_CHARGING_PROFILE", fmt.Sprintf("period[%d].startPeriod is required", i))
+		} else {
+			if i == 0 && *per.StartPeriod != 0 {
+				l.addDiag(lineNo, "error", "ERR_INVALID_CHARGING_PROFILE", "first chargingSchedulePeriod must have startPeriod == 0")
+			}
+			if *per.StartPeriod <= prev {
+				l.addDiag(lineNo, "error", "ERR_INVALID_CHARGING_PROFILE", fmt.Sprintf("period[%d].startPeriod (%d) must be strictly increasing", i, *per.StartPeriod))
+			}
+			prev = *per.StartPeriod
 		}
-		prev = per.StartPeriod
+		if per.NumberPhases != nil && (*per.NumberPhases < 1 || *per.NumberPhases > 3) {
+			l.addDiag(lineNo, "error", "ERR_INVALID_CHARGING_PROFILE", fmt.Sprintf("period[%d].numberPhases (%d) must be between 1 and 3", i, *per.NumberPhases))
+		}
 		lim, err := rpc.ParseDecimalScaled(per.Limit.String(), 3)
 		if err != nil || lim < 0 {
 			l.addDiag(lineNo, "error", "ERR_INVALID_CHARGING_PROFILE", fmt.Sprintf("period[%d].limit (%q) must be non-negative decimal", i, per.Limit.String()))
@@ -666,6 +686,48 @@ func parseDir(dir, from string) Direction {
 	default:
 		return ""
 	}
+}
+
+func detectExplicitVersion(action string, payload json.RawMessage) rpc.Version {
+	switch action {
+	case "TransactionEvent", "RequestStartTransaction", "RequestStopTransaction",
+		"SetVariables", "GetVariables", "NotifyEvent", "SecurityEventNotification",
+		"GetBaseReport", "SetDisplayMessage", "ClearDisplayMessage", "GetDisplayMessages",
+		"NotifyDisplayMessages", "NotifyReport", "NotifyMonitoringReport",
+		"GetMonitoringReport", "GetReport", "GetTransactionStatus", "GetChargingProfiles",
+		"ReportChargingProfiles", "ReservationStatusUpdate", "ClearedChargingLimit",
+		"NotifyChargingLimit", "NotifyEVChargingNeeds", "NotifyEVChargingSchedule",
+		"NotifyCustomerInformation", "CustomerInformation", "CostUpdated",
+		"SetMonitoringBase", "SetMonitoringLevel", "SetNetworkProfile",
+		"SetVariableMonitoring", "ClearVariableMonitoring", "PublishFirmware",
+		"PublishFirmwareStatusNotification", "UnpublishFirmware",
+		"Get15118EVCertificate", "GetCertificateStatus":
+		return rpc.Version201
+	case "StartTransaction", "StopTransaction", "RemoteStartTransaction", "RemoteStopTransaction",
+		"GetConfiguration", "ChangeConfiguration", "GetDiagnostics",
+		"DiagnosticsStatusNotification", "ExtendedTriggerMessage", "SignedUpdateFirmware",
+		"SignedFirmwareStatusNotification":
+		return rpc.Version16
+	}
+	if len(payload) > 0 {
+		var m map[string]json.RawMessage
+		if json.Unmarshal(payload, &m) == nil {
+			for _, k := range []string{"chargingStation", "evseId", "connectorStatus", "idToken", "customData"} {
+				if _, ok := m[k]; ok {
+					return rpc.Version201
+				}
+			}
+			for _, k := range []string{"idTag", "chargePointVendor"} {
+				if _, ok := m[k]; ok {
+					return rpc.Version16
+				}
+			}
+			if _, ok := m["connectorId"]; ok {
+				return rpc.Version16
+			}
+		}
+	}
+	return rpc.VersionUnknown
 }
 
 func inferCallDirection(action string) Direction {

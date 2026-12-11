@@ -16,7 +16,7 @@ import (
 
 var (
 	authHeaderRe = regexp.MustCompile(`(?i)(Authorization\s*:\s*(?:Basic|Bearer)\s+)([^\s"']+)`)
-	basicURLRe   = regexp.MustCompile(`(wss?://[^:\s/]+:)([^@\s/]+)(@)`)
+	basicURLRe   = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://[^:\s/"']+:)([^@\s/"']+)(@)`)
 	vinRe        = regexp.MustCompile(`\b[A-HJ-NPR-Z0-9]{17}\b`)
 	macRe        = regexp.MustCompile(`\b(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}\b`)
 )
@@ -86,10 +86,20 @@ func RedactLineWithSalt(line []byte, salt string) []byte {
 	return b
 }
 
+func scrubInlineURLAndAuth(s string) string {
+	s = authHeaderRe.ReplaceAllString(s, `${1}[REDACTED]`)
+	s = basicURLRe.ReplaceAllString(s, `${1}[REDACTED]${3}`)
+	return s
+}
+
 func scrubValue(v any, parentKey, salt string) {
 	switch val := v.(type) {
 	case []any:
-		for _, elem := range val {
+		for i, elem := range val {
+			if s, ok := elem.(string); ok {
+				val[i] = scrubInlineURLAndAuth(s)
+				continue
+			}
 			scrubValue(elem, parentKey, salt)
 		}
 	case map[string]any:
@@ -109,6 +119,15 @@ func scrubValue(v any, parentKey, salt string) {
 					val["value"] = maskToken("SEC", s, salt)
 					skipValueScrub = true
 				}
+				if attrs, ok := val["variableAttribute"].([]any); ok {
+					for _, item := range attrs {
+						if am, ok := item.(map[string]any); ok {
+							if s, ok := am["value"].(string); ok && s != "" {
+								am["value"] = maskToken("SEC", s, salt)
+							}
+						}
+					}
+				}
 			}
 		}
 		for k, child := range val {
@@ -121,7 +140,7 @@ func scrubValue(v any, parentKey, salt string) {
 				}
 			case "chargepointserialnumber", "chargeboxserialnumber", "meterserialnumber", "serialnumber",
 				"iccid", "imsi", "vin", "macaddress", "mac", "emaid", "password",
-				"authorization", "basicauth", "authorizationkey", "basicauthpassword":
+				"authorization", "basicauth", "authorizationkey", "basicauthpassword", "apnpassword":
 				if s, ok := child.(string); ok && s != "" {
 					val[k] = maskToken("SEC", s, salt)
 					continue
@@ -130,6 +149,7 @@ func scrubValue(v any, parentKey, salt string) {
 			// Preserve UniqueId, Action, measurands, and numeric int64 Wh registers untouched.
 			if kl == "value" && !skipValueScrub {
 				if s, ok := child.(string); ok {
+					s = scrubInlineURLAndAuth(s)
 					// Scrub if it looks like a MAC address or VIN (with >= 1 alpha char) in a string value,
 					// otherwise keep numeric strings (including 17-digit Wh registers) intact.
 					if macRe.MatchString(s) {
@@ -146,6 +166,10 @@ func scrubValue(v any, parentKey, salt string) {
 					val[k] = s
 					continue
 				}
+			}
+			if s, ok := child.(string); ok {
+				val[k] = scrubInlineURLAndAuth(s)
+				continue
 			}
 			scrubValue(child, kl, salt)
 		}
