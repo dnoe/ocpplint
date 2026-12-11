@@ -637,9 +637,34 @@ type sampledValueRaw struct {
 	} `json:"unitOfMeasure"`
 }
 
+func energyRegisterContextPriority(eventType, context string) int {
+	ctx := strings.TrimSpace(context)
+	switch eventType {
+	case "session.stopped":
+		if ctx == "Transaction.End" {
+			return 2
+		}
+		if ctx == "Transaction.Begin" {
+			return 0
+		}
+		return 1
+	case "session.started":
+		if ctx == "Transaction.Begin" {
+			return 2
+		}
+		return 1
+	default:
+		return 1
+	}
+}
+
 func applyMeterValues(mvList []meterValueRaw, m *Metrics, nf *NormalizedFrame, topLevelHasTS bool, addQuirk func(string)) {
 	var bestTS time.Time
 	hasBestTS := false
+
+	bestRegPrio := -1
+	var bestRegTS time.Time
+	bestRegHasTS := false
 
 	var hasUnphasedPower, hasUnphasedCurrent, hasUnphasedVoltage, hasUnphasedFreq bool
 	var phasedPower map[string]int64
@@ -648,18 +673,22 @@ func applyMeterValues(mvList []meterValueRaw, m *Metrics, nf *NormalizedFrame, t
 	var phasedFreq map[string]int64
 
 	for _, mv := range mvList {
-		if mv.Timestamp != "" && !topLevelHasTS {
+		var mvTS time.Time
+		hasMVTS := false
+		if mv.Timestamp != "" {
 			if normTS, repaired, err := RepairTimestamp(mv.Timestamp); err == nil {
 				if parsedTS, perr := time.Parse(time.RFC3339, normTS); perr == nil {
-					if !hasBestTS || !parsedTS.Before(bestTS) {
+					mvTS = parsedTS
+					hasMVTS = true
+					if !topLevelHasTS && (!hasBestTS || !parsedTS.Before(bestTS)) {
 						bestTS = parsedTS
 						hasBestTS = true
 						nf.ChargerTimestamp = normTS
 					}
-				} else if nf.ChargerTimestamp == "" {
+				} else if !topLevelHasTS && nf.ChargerTimestamp == "" {
 					nf.ChargerTimestamp = normTS
 				}
-				if repaired {
+				if repaired && !topLevelHasTS {
 					addQuirk("repaired_non_iso_timestamp")
 				}
 			}
@@ -690,21 +719,53 @@ func applyMeterValues(mvList []meterValueRaw, m *Metrics, nf *NormalizedFrame, t
 
 			switch meas {
 			case "Energy.Active.Import.Register":
+				if phase != "" {
+					continue
+				}
 				if unit == "" {
 					unit = "Wh"
 					addQuirk("defaulted_missing_unit")
 				}
 				if v, err := ConvertEnergyWhWithMultiplier(valStr, unit, multiplier); err == nil {
-					m.HasEnergyRegister = true
-					m.EnergyRegisterWh = v
+					prio := energyRegisterContextPriority(nf.EventType, sv.Context)
+					replace := false
+					if !m.HasEnergyRegister || prio > bestRegPrio {
+						replace = true
+					} else if prio == bestRegPrio {
+						if hasMVTS && bestRegHasTS {
+							if nf.EventType == "session.started" {
+								replace = mvTS.Before(bestRegTS)
+							} else {
+								replace = !mvTS.Before(bestRegTS)
+							}
+						} else if hasMVTS && !bestRegHasTS {
+							replace = true
+						} else if !hasMVTS && !bestRegHasTS {
+							replace = true
+						}
+					}
+					if replace {
+						m.HasEnergyRegister = true
+						m.EnergyRegisterWh = v
+						bestRegPrio = prio
+						bestRegTS = mvTS
+						bestRegHasTS = hasMVTS
+					}
 				}
 			case "Energy.Active.Import.Interval":
+				if phase != "" {
+					continue
+				}
 				if unit == "" {
 					unit = "Wh"
 				}
 				if v, err := ConvertEnergyWhWithMultiplier(valStr, unit, multiplier); err == nil {
-					m.HasSessionEnergy = true
-					m.SessionEnergyWh = v
+					if !m.HasSessionEnergy {
+						m.HasSessionEnergy = true
+						m.SessionEnergyWh = v
+					} else {
+						m.SessionEnergyWh += v
+					}
 				}
 			case "Power.Active.Import":
 				if unit == "" {

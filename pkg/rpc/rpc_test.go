@@ -264,3 +264,61 @@ func TestFramingValidationAndParseMessageForGateway(t *testing.T) {
 		t.Fatalf("4-elem CALLERROR quirk failed: %+v err=%v", m4, err)
 	}
 }
+
+func TestApplyMeterValuesRegisterPhaseContextOrderingAndIntervalSum(t *testing.T) {
+	// 1. 3-phase MeterValues where unphased total register is 12000 Wh followed by phase L3 = 0 Wh -> 12000 Wh.
+	rawPhase := []byte(`[2,"ph1","MeterValues",{"connectorId":1,"transactionId":9,"meterValue":[{"timestamp":"2026-12-10T10:00:00Z","sampledValue":[{"value":"12000","measurand":"Energy.Active.Import.Register","unit":"Wh"},{"value":"4000","measurand":"Energy.Active.Import.Register","phase":"L1","unit":"Wh"},{"value":"8000","measurand":"Energy.Active.Import.Register","phase":"L2","unit":"Wh"},{"value":"0","measurand":"Energy.Active.Import.Register","phase":"L3","unit":"Wh"}]}]}]`)
+	mPhase, err := ParseMessage(rawPhase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nfPhase, err := NormalizeCall(Version16, mPhase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !nfPhase.Metrics.HasEnergyRegister || nfPhase.Metrics.EnergyRegisterWh != 12000 {
+		t.Fatalf("EnergyRegisterWh = %d (has=%v), want 12000", nfPhase.Metrics.EnergyRegisterWh, nfPhase.Metrics.HasEnergyRegister)
+	}
+
+	// 2. Unsorted TransactionEvent(Ended) with Transaction.End before Transaction.Begin -> 15000 Wh.
+	rawEnded := []byte(`[2,"txe1","TransactionEvent",{"eventType":"Ended","timestamp":"2026-12-10T10:30:05Z","evse":{"id":1,"connectorId":1},"transactionInfo":{"transactionId":"tx-order"},"meterValue":[{"timestamp":"2026-12-10T10:30:00Z","sampledValue":[{"value":"15000","context":"Transaction.End","measurand":"Energy.Active.Import.Register","unit":"Wh"}]},{"timestamp":"2026-12-10T10:00:00Z","sampledValue":[{"value":"10000","context":"Transaction.Begin","measurand":"Energy.Active.Import.Register","unit":"Wh"}]}]}]`)
+	mEnded, err := ParseMessage(rawEnded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nfEnded, err := NormalizeCall(Version201, mEnded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !nfEnded.Metrics.HasEnergyRegister || nfEnded.Metrics.EnergyRegisterWh != 15000 {
+		t.Fatalf("TransactionEvent Ended EnergyRegisterWh = %d (has=%v), want 15000", nfEnded.Metrics.EnergyRegisterWh, nfEnded.Metrics.HasEnergyRegister)
+	}
+
+	// 3. Unsorted multi-timestamp MeterValues (10:15 before 10:05) -> latest 5000 Wh.
+	rawUnsorted := []byte(`[2,"mv1","MeterValues",{"connectorId":1,"transactionId":10,"meterValue":[{"timestamp":"2026-12-10T10:15:00Z","sampledValue":[{"value":"5000","measurand":"Energy.Active.Import.Register","unit":"Wh"}]},{"timestamp":"2026-12-10T10:05:00Z","sampledValue":[{"value":"2000","measurand":"Energy.Active.Import.Register","unit":"Wh"}]}]}]`)
+	mUnsorted, err := ParseMessage(rawUnsorted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nfUnsorted, err := NormalizeCall(Version16, mUnsorted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if nfUnsorted.Metrics.EnergyRegisterWh != 5000 {
+		t.Fatalf("unsorted MeterValues EnergyRegisterWh = %d, want 5000", nfUnsorted.Metrics.EnergyRegisterWh)
+	}
+
+	// 4. Multi-sample Energy.Active.Import.Interval sums all unphased intervals (500 + 600 + 400 = 1500) and ignores phased duplicates.
+	rawInterval := []byte(`[2,"iv1","MeterValues",{"connectorId":1,"transactionId":11,"meterValue":[{"timestamp":"2026-12-10T10:05:00Z","sampledValue":[{"value":"500","measurand":"Energy.Active.Import.Interval","unit":"Wh"},{"value":"500","measurand":"Energy.Active.Import.Interval","phase":"L1","unit":"Wh"}]},{"timestamp":"2026-12-10T10:10:00Z","sampledValue":[{"value":"0.600","measurand":"Energy.Active.Import.Interval","unit":"kWh"}]},{"timestamp":"2026-12-10T10:15:00Z","sampledValue":[{"value":"400","measurand":"Energy.Active.Import.Interval","unit":"Wh"}]}]}]`)
+	mInterval, err := ParseMessage(rawInterval)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nfInterval, err := NormalizeCall(Version16, mInterval)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !nfInterval.Metrics.HasSessionEnergy || nfInterval.Metrics.SessionEnergyWh != 1500 {
+		t.Fatalf("Interval sum SessionEnergyWh = %d (has=%v), want 1500", nfInterval.Metrics.SessionEnergyWh, nfInterval.Metrics.HasSessionEnergy)
+	}
+}
