@@ -1,0 +1,299 @@
+name: "OCPP 1.6-J / 2.0.1 Trace Linter (ocpplint)"
+author: "Dan Noé (isomerica labs)"
+description: "100% offline OCPP 1.6-J and 2.0.1 JSONL trace linter (1-in-flight CALL mutex, state transitions, Wh monotonicity) for CI/CD. Zero API keys, zero data egress."
+
+branding:
+  icon: "zap"
+  color: "green"
+
+inputs:
+  files:
+    description: "Newline- or space-separated file paths, directories, or globs to lint."
+    required: true
+  proto:
+    description: "OCPP protocol hint: auto, 1.6, or 2.0.1."
+    required: false
+    default: "auto"
+  extra-args:
+    description: "Additional flags passed to `ocpplint check`."
+    required: false
+    default: ""
+  version:
+    description: "Release version tag to install (e.g. 'latest', 'v0.1.5'), or 'source' to build from action_path."
+    required: false
+    default: "latest"
+
+outputs:
+  checked:
+    description: "Total number of files checked."
+    value: ${{ steps.lint.outputs.checked }}
+  failed:
+    description: "Number of files that failed validation."
+    value: ${{ steps.lint.outputs.failed }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Install ocpplint
+      id: install
+      shell: bash
+      env:
+        INPUT_VERSION: ${{ inputs.version }}
+        ACTION_PATH: ${{ github.action_path }}
+        RUNNER_OS_NAME: ${{ runner.os }}
+        RUNNER_ARCH_NAME: ${{ runner.arch }}
+      run: |
+        set -euo pipefail
+
+        BIN_DIR="${RUNNER_TEMP}/ocpplint-bin"
+        mkdir -p "${BIN_DIR}"
+        BIN_PATH="${BIN_DIR}/ocpplint"
+
+        if [ "${INPUT_VERSION}" = "source" ]; then
+          echo "Building ocpplint from source (${ACTION_PATH})..."
+          (cd "${ACTION_PATH}" && go build -o "${BIN_PATH}" ./cmd/ocpplint)
+        else
+          case "${RUNNER_OS_NAME}" in
+            Linux) OS="linux" ;;
+            macOS) OS="darwin" ;;
+            *)
+              echo "::error::Unsupported runner OS: ${RUNNER_OS_NAME}"
+              exit 1
+              ;;
+          esac
+
+          case "${RUNNER_ARCH_NAME}" in
+            X64|x64|amd64) ARCH="amd64" ;;
+            ARM64|arm64) ARCH="arm64" ;;
+            *)
+              echo "::error::Unsupported runner arch: ${RUNNER_ARCH_NAME}"
+              exit 1
+              ;;
+          esac
+
+          if [ "${INPUT_VERSION}" = "latest" ]; then
+            EFFECTIVE_URL="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/dnoe/ocpplint/releases/latest")"
+            TAG="${EFFECTIVE_URL##*/}"
+            if [ -z "${TAG}" ] || [ "${TAG}" = "releases" ] || [ "${TAG}" = "latest" ]; then
+              echo "::error::Failed to resolve latest release tag for dnoe/ocpplint (got: ${EFFECTIVE_URL})"
+              exit 1
+            fi
+          else
+            case "${INPUT_VERSION}" in
+              v*) TAG="${INPUT_VERSION}" ;;
+              *) TAG="v${INPUT_VERSION}" ;;
+            esac
+          fi
+
+          VER="${TAG#v}"
+          ARCHIVE="ocpplint_${VER}_${OS}_${ARCH}.tar.gz"
+          BASE_URL="https://github.com/dnoe/ocpplint/releases/download/${TAG}"
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "${TMP_DIR}"' EXIT
+
+          echo "Downloading ${ARCHIVE} (${TAG})..."
+          curl -fsSL -o "${TMP_DIR}/${ARCHIVE}" "${BASE_URL}/${ARCHIVE}"
+
+          CHECKSUMS_FILE="${TMP_DIR}/checksums.txt"
+          if ! curl -fsSL -o "${CHECKSUMS_FILE}" "${BASE_URL}/checksums.txt"; then
+            curl -fsSL -o "${CHECKSUMS_FILE}" "${BASE_URL}/SHA256SUMS.txt"
+          fi
+
+          EXPECTED_SHA="$(awk -v file="${ARCHIVE}" '$2 == file || $2 == "*" file { print $1; exit }' "${CHECKSUMS_FILE}")"
+          if [ -z "${EXPECTED_SHA}" ]; then
+            echo "::error::No SHA256 checksum entry found for ${ARCHIVE}"
+            exit 1
+          fi
+
+          if command -v sha256sum >/dev/null 2>&1; then
+            ACTUAL_SHA="$(sha256sum "${TMP_DIR}/${ARCHIVE}" | awk '{ print $1 }')"
+          else
+            ACTUAL_SHA="$(shasum -a 256 "${TMP_DIR}/${ARCHIVE}" | awk '{ print $1 }')"
+          fi
+
+          if [ "${ACTUAL_SHA}" != "${EXPECTED_SHA}" ]; then
+            echo "::error::SHA256 checksum mismatch for ${ARCHIVE} (expected ${EXPECTED_SHA}, got ${ACTUAL_SHA})"
+            exit 1
+          fi
+
+          tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "${TMP_DIR}"
+          FOUND_BIN="$(find "${TMP_DIR}" -maxdepth 2 -type f -name ocpplint | head -n 1)"
+          if [ -z "${FOUND_BIN}" ]; then
+            echo "::error::ocpplint binary not found inside ${ARCHIVE}"
+            exit 1
+          fi
+          mv "${FOUND_BIN}" "${BIN_PATH}"
+          chmod +x "${BIN_PATH}"
+        fi
+
+        echo "bin=${BIN_PATH}" >> "${GITHUB_OUTPUT}"
+        echo "${BIN_DIR}" >> "${GITHUB_PATH}"
+
+    - name: Run offline ocpplint checks
+      id: lint
+      shell: bash
+      env:
+        BIN_PATH: ${{ steps.install.outputs.bin }}
+        INPUT_FILES: ${{ inputs.files }}
+        INPUT_PROTO: ${{ inputs.proto }}
+        INPUT_EXTRA_ARGS: ${{ inputs.extra-args }}
+      run: |
+        python3 - <<'PY'
+        import glob
+        import json
+        import os
+        import shlex
+        import subprocess
+        import sys
+
+
+        def escape_data(s: str) -> str:
+            return s.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+
+        def escape_prop(s: str) -> str:
+            return escape_data(s).replace(":", "%3A").replace(",", "%2C")
+
+
+        def emit_annotation(level: str, path: str, msg: str, line=None):
+            props = [f"file={escape_prop(path)}"]
+            if isinstance(line, int) and line > 0:
+                props.append(f"line={line}")
+            print(f"::{level} {','.join(props)}::{escape_data(msg)}")
+
+
+        def expand_targets(raw: str):
+            tokens = []
+            for line in raw.splitlines():
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                tokens.extend(shlex.split(line))
+
+            matched = []
+            seen = set()
+
+            def add_file(p: str):
+                norm = os.path.normpath(p)
+                if norm not in seen:
+                    seen.add(norm)
+                    matched.append(norm)
+
+            for tok in tokens:
+                hits = sorted(glob.glob(tok, recursive=True))
+                if not hits and os.path.exists(tok):
+                    hits = [tok]
+                for h in hits:
+                    if os.path.isdir(h):
+                        for root, dirs, files in os.walk(h):
+                            dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+                            for fname in sorted(files):
+                                if fname.startswith("."):
+                                    continue
+                                add_file(os.path.join(root, fname))
+                    elif os.path.isfile(h):
+                        add_file(h)
+            return matched
+
+
+        bin_path = os.environ["BIN_PATH"]
+        files = expand_targets(os.environ.get("INPUT_FILES", ""))
+        if not files:
+            print("::error::No files matched input 'files'.")
+            sys.exit(1)
+
+        base_cmd = [bin_path, "check", "--json"]
+        proto = os.environ.get("INPUT_PROTO", "").strip()
+        if proto:
+            base_cmd.extend(["--proto", proto])
+        extra_args = os.environ.get("INPUT_EXTRA_ARGS", "").strip()
+        if extra_args:
+            base_cmd.extend(shlex.split(extra_args))
+
+        checked = 0
+        failed = 0
+        rows = []
+
+        for path in files:
+            checked += 1
+            proc = subprocess.run(base_cmd + [path], capture_output=True, text=True)
+            data = None
+            if proc.stdout.strip():
+                try:
+                    data = json.loads(proc.stdout)
+                except json.JSONDecodeError:
+                    data = None
+
+            diags = data.get("diagnostics") or [] if isinstance(data, dict) else []
+            top_error = data.get("error") if isinstance(data, dict) else None
+            ok = (proc.returncode == 0) and (bool(data.get("ok", True)) if isinstance(data, dict) else True)
+
+            err_count = 0
+            warn_count = 0
+            for d in diags:
+                if not isinstance(d, dict):
+                    continue
+                sev = str(d.get("severity", "error")).lower()
+                code = str(d.get("code", "")).strip()
+                msg = str(d.get("message", "")).strip()
+                full_msg = f"{code}: {msg}" if code and msg else (code or msg or "validation diagnostic")
+                line = d.get("line")
+                if sev in ("error", "err", "fatal"):
+                    err_count += 1
+                    emit_annotation("error", path, full_msg, line=line)
+                elif sev in ("warning", "warn"):
+                    warn_count += 1
+                    emit_annotation("warning", path, full_msg, line=line)
+
+            if not ok:
+                failed += 1
+                if err_count == 0:
+                    err_count = 1
+                    fallback = top_error or proc.stderr.strip() or f"ocpplint exited with code {proc.returncode}"
+                    emit_annotation("error", path, fallback)
+
+            detail = ""
+            if isinstance(data, dict):
+                detected = str(data.get("protocol", "")).strip()
+                frames = data.get("frames")
+                parts = []
+                if detected:
+                    parts.append(detected)
+                if isinstance(frames, int):
+                    parts.append(f"{frames} frames")
+                detail = ", ".join(parts)
+            if not detail:
+                detail = "ok" if ok else (top_error or "validation failed")
+            status_cell = "PASS" if ok else "FAIL"
+            rows.append((path, status_cell, err_count, warn_count, detail))
+
+        github_output = os.environ.get("GITHUB_OUTPUT")
+        if github_output:
+            with open(github_output, "a", encoding="utf-8") as fh:
+                fh.write(f"checked={checked}\n")
+                fh.write(f"failed={failed}\n")
+
+        summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+        if summary_path:
+            lines = [
+                "### ocpplint — Offline OCPP Trace Validation Summary",
+                "",
+                f"Checked **{checked}** file(s) — **{checked - failed}** passed, **{failed}** failed.",
+                "",
+                "| File | Status | Errors | Warnings | Details |",
+                "| --- | --- | ---: | ---: | --- |",
+            ]
+            for path, status_cell, err_c, warn_c, detail in rows:
+                safe_detail = str(detail).replace("|", "\\|").replace("\n", " ")
+                lines.append(f"| `{path}` | {status_cell} | {err_c} | {warn_c} | {safe_detail} |")
+            lines.extend([
+                "",
+                "<sub>Offline check by [ocpplint](https://github.com/dnoe/ocpplint) · Need hosted OCPP 1.6-J/2.0.1 WebSocket termination & webhooks? See [ocpphook.dev](https://ocpphook.dev).</sub>",
+                "",
+            ])
+            with open(summary_path, "a", encoding="utf-8") as fh:
+                fh.write("\n".join(lines))
+
+        print(f"ocpplint: checked={checked} failed={failed}")
+        sys.exit(1 if failed > 0 else 0)
+        PY

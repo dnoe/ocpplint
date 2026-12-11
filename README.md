@@ -13,6 +13,28 @@ go install github.com/dnoe/ocpplint/cmd/ocpplint@latest
 go install github.com/dnoe/ocpplint/cmd/ocppconform@latest
 ```
 
+## GitHub Action (Offline CI/CD)
+
+Validate OCPP 1.6-J and 2.0.1 `.jsonl` charger traces directly in GitHub Actions — **100% offline** in your runner with zero API keys and zero data egress:
+
+```yaml
+- name: Validate OCPP session traces
+  uses: dnoe/ocpplint@v0
+  with:
+    files: |
+      traces/**/*.jsonl
+    proto: auto
+```
+
+| Input | Required | Default | Description |
+| --- | --- | --- | --- |
+| `files` | Yes | — | Newline- or space-separated file paths, directories, or globs |
+| `proto` | No | `"auto"` | OCPP protocol hint (`auto`, `1.6`, or `2.0.1`) |
+| `extra-args` | No | `""` | Additional flags passed to `ocpplint check` |
+| `version` | No | `"latest"` | Release tag to install (or `source` to build from the action checkout) |
+
+The action emits inline PR file/line annotations (`::error` / `::warning`), writes a Markdown table to the GitHub Actions job summary, and exposes `checked` and `failed` outputs.
+
 ## Subcommands (`ocpplint`)
 
 ```bash
@@ -61,12 +83,12 @@ ocppconform --base-url https://api.ocpphook.dev --web-url https://ocpphook.dev -
 - [Wallbox Pulsar Plus / Commander OCPP 1.6-J Setup](https://ocpphook.dev/docs/wallbox-pulsar-ocpp-setup)
 - [Complete OCPP Docs Index](https://ocpphook.dev/docs) · [LLMs.txt](https://ocpphook.dev/llms.txt)
 
-## Free Local CLI (`ocpplint`) vs. Hosted CSMS Proxy (`ocpphook.dev`)
+## Free Local CLI & GitHub Action (`ocpplint`) vs. Hosted CSMS Proxy (`ocpphook.dev`)
 
-| Capability | `ocpplint` (MIT CLI / MCP, `$0`) | `ocpphook.dev` Hosted Gateway |
+| Capability | `ocpplint` (MIT CLI / Action / MCP, `$0`) | [`ocpphook.dev`](https://ocpphook.dev) Hosted Gateway |
 | --- | --- | --- |
-| Best for | Offline `.jsonl` trace linting, `sim` virtual charger CI tests, RFID redaction, vendor lookups & `ocpplint mcp` | Always-on public `wss://ws.ocpphook.dev/{tenant}/{cp_id}` termination for real EV chargers |
-| Charger Fleet & Downlink | Simulated chargers & offline trace normalization | Managed OCPP 1.6-J/2.0.1 WebSocket proxy, edge Heartbeat absorption, serialized 1-in-flight `CALL` queue, HMAC webhooks & `Authorize` callouts |
+| Best for | Offline `.jsonl` trace linting, `dnoe/ocpplint@v0` CI gating, `sim` virtual charger tests, RFID redaction, vendor lookups & `ocpplint mcp` | Always-on public `wss://ws.ocpphook.dev/{tenant}/{cp_id}` termination for real EV chargers |
+| Charger Fleet & Downlink | Simulated chargers, offline GitHub Action & offline trace normalization | Managed OCPP 1.6-J/2.0.1 WebSocket proxy, edge Heartbeat absorption, serialized 1-in-flight `CALL` queue, HMAC webhooks & `Authorize` callouts |
 | Pricing & OEM Rights | `$0` (MIT open source) | `$0/mo` Sandbox (2 chargers); `$19/mo` Starter (15 chargers + `$1.50`/extra); `$89/mo` Network (100 chargers + `$1.00`/extra); `$249/mo` Scale (400 chargers + `$0.60`/extra); `$0` OEM royalties |
 
 ## Exit Codes
@@ -75,3 +97,11 @@ ocppconform --base-url https://api.ocpphook.dev --web-url https://ocpphook.dev -
 - `1`: Protocol/linting error (`ERR_CONCURRENT_CALL`, `ERR_METER_REGISTER_REGRESSION`, illegal state transition, etc.).
 - `2`: CLI usage, WebSocket connection, or file I/O error.
 - `3`: API quota/spend cap exceeded (`429`) or invalid `$OCPPHOOK_API_KEY` (`401`).
+
+## Composable Webhook Pipeline & Related Tools
+
+When pairing `ocpphook.dev` webhooks with downstream billing, roaming, or energy-management systems, you can compose optional [isomerica.net](https://isomerica.net) pipeline mix-ins:
+
+- **Webhook Pipeline Mix-Ins:** [sievehook.dev](https://sievehook.dev) / [`sievelint`](https://github.com/dnoe/sievelint) (exact-decimal filtering, deduplication & HMAC verification) · [maphook.dev](https://maphook.dev) / [`maplint`](https://github.com/dnoe/maplint) (deterministic JSON field mapping) · [spoolhook.dev](https://spoolhook.dev) / [`spoolctl`](https://github.com/dnoe/spoolctl) (durable buffering, rate-limited drain & DLQ replay)
+- **Fleet, Logistics & Hardware:** [cargohook.dev](https://cargohook.dev) / [`cargolint`](https://github.com/dnoe/cargolint) (IATA Cargo-IMP/XML) · [gpshook.dev](https://gpshook.dev) / [`gpslint`](https://github.com/dnoe/gpslint) (GPS telematics) · [xerhook.dev](https://xerhook.dev) / [`xerlint`](https://github.com/dnoe/xerlint) (Primavera P6 XER)
+- **Commerce & EDI:** [x12hook.dev](https://x12hook.dev) / [`x12lint`](https://github.com/dnoe/x12lint) (ANSI X12) · [edifacthook.dev](https://edifacthook.dev) / [`edifactlint`](https://github.com/dnoe/edifactlint) (UN/EDIFACT) · [cxmlhook.dev](https://cxmlhook.dev) / [`cxmllint`](https://github.com/dnoe/cxmllint) (cXML) · [zughook.dev](https://zughook.dev) (ZUGFeRD/Factur-X) · [ledeshook.dev](https://ledeshook.dev) / [`ledeslint`](https://github.com/dnoe/ledeslint) (LEDES legal billing) · [as2hook.dev](https://as2hook.dev) (AS2)

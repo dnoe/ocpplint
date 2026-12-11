@@ -1,0 +1,30 @@
+name: Test Action
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  test-action:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Lint sample OCPP 1.6-J & 2.0.1 traces (offline action)
+        id: lint
+        uses: ./
+        with:
+          files: |
+            examples/valid_session_16.jsonl
+            examples/valid_session_201.jsonl
+          proto: auto
+          version: latest
+
+      - name: Verify action outputs
+        shell: bash
+        run: |
+          test "${{ steps.lint.outputs.checked }}" = "2"
+          test "${{ steps.lint.outputs.failed }}" = "0"
