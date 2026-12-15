@@ -32,3 +32,14 @@ jobs:
         run: |
           go test -count=1 -race -coverprofile=coverage.out ./...
           go tool cover -func=coverage.out
+
+      - name: Fuzz smoke checks
+        run: |
+          go test -run=^$ -fuzz="^FuzzLintJSONL$" -fuzztime=2s ./pkg/state
+          go test -run=^$ -fuzz="^FuzzRedactTrace$" -fuzztime=2s ./pkg/redact
+          for target in FuzzParseMessageAndGateway FuzzRepairTimestamp FuzzConvertEnergyWh; do
+            go test -run=^$ -fuzz="^${target}$" -fuzztime=2s ./pkg/rpc
+          done
+          for target in FuzzWSFrameRead FuzzNegotiateSubprotocol; do
+            go test -run=^$ -fuzz="^${target}$" -fuzztime=2s ./pkg/ws
+          done
