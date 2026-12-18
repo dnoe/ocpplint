@@ -12,8 +12,8 @@ import (
 )
 
 var (
-	version = "dev"
-	commit  = "none"
+	version = "0.1.7"
+	commit  = "dev"
 )
 
 func main() {
@@ -24,9 +24,10 @@ func main() {
 	requireAuth := flag.Bool("require-auth", false, "fail if API key missing on all profile")
 	jsonOut := flag.Bool("json", false, "output JSON")
 	showVersion := flag.Bool("version", false, "print version and exit")
+	showVersionShort := flag.Bool("v", false, "print version and exit")
 	flag.Parse()
 
-	if *showVersion {
+	if *showVersion || *showVersionShort {
 		fmt.Printf("ocppconform %s (%s)\n", version, commit)
 		return
 	}

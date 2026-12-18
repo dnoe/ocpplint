@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -221,12 +222,54 @@ func TestSim201StrictSchemaCompliance(t *testing.T) {
 	}
 }
 
+func TestNIT985TrailingFlagsMissingFileAndStdinCap(t *testing.T) {
+	dir := t.TempDir()
+	inPath := dir + "/in.jsonl"
+	outPath := dir + "/safe.jsonl"
+	if err := os.WriteFile(inPath, []byte("[2,\"1\",\"Authorize\",{\"idTag\":\"TAG123\"}]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var out, errBuf bytes.Buffer
+	if code := run([]string{"redact", inPath, "-o", outPath}, nil, &out, &errBuf, http.DefaultClient); code != 0 {
+		t.Fatalf("redact trailing -o failed: code=%d stderr=%s", code, errBuf.String())
+	}
+	redacted, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatalf("expected output file %s to be written: %v", outPath, err)
+	}
+	if strings.Contains(string(redacted), "TAG123") {
+		t.Fatalf("expected TAG123 redacted, got %s", redacted)
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"check", inPath, "--json"}, nil, &out, &errBuf, http.DefaultClient); code != 0 || !strings.Contains(out.String(), `"ok"`) {
+		t.Fatalf("check trailing --json failed: code=%d out=%s err=%s", code, out.String(), errBuf.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"explain", "FormationViolation", "--json"}, nil, &out, &errBuf, http.DefaultClient); code != 0 || !strings.Contains(out.String(), `"matches"`) {
+		t.Fatalf("explain trailing --json failed: code=%d out=%s err=%s", code, out.String(), errBuf.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"check", dir + "/does-not-exist.jsonl"}, nil, &out, &errBuf, http.DefaultClient); code != 2 {
+		t.Fatalf("expected exit 2 on missing file, got %d (stderr=%s)", code, errBuf.String())
+	}
+
+	if _, err := readAllCapped(strings.NewReader("123456"), 5); err == nil {
+		t.Fatal("expected readAllCapped to return error when input exceeds limit")
+	}
+}
+
 func TestRedactSaltJSONNormalizeJSONLAndMCPPingNotification(t *testing.T) {
 	var out, errBuf bytes.Buffer
 
-	// --version checks 0.1.3
-	if code := run([]string{"--version"}, nil, &out, &errBuf, http.DefaultClient); code != 0 || !strings.Contains(out.String(), "0.1.3") {
-		t.Fatalf("--version = %q (code=%d), want 0.1.3", out.String(), code)
+	// --version checks 0.1.7
+	if code := run([]string{"--version"}, nil, &out, &errBuf, http.DefaultClient); code != 0 || !strings.Contains(out.String(), "0.1.7") {
+		t.Fatalf("--version = %q (code=%d), want 0.1.7", out.String(), code)
 	}
 
 	// redact --salt --json

@@ -3,7 +3,7 @@
   "name": "io.github.dnoe/ocpplint",
   "title": "OCPPLint (EV Charging OCPP)",
   "description": "OCPP 1.6-J & 2.0.1 EV charger trace linter, schema validator & simulator MCP server.",
-  "version": "0.1.4",
+  "version": "0.1.7",
   "websiteUrl": "https://ocpphook.dev",
   "repository": {
     "url": "https://github.com/dnoe/ocpplint",
@@ -12,7 +12,7 @@
   "packages": [
     {
       "registryType": "oci",
-      "identifier": "ghcr.io/dnoe/ocpplint:0.1.4",
+      "identifier": "ghcr.io/dnoe/ocpplint:0.1.7",
       "runtimeHint": "docker",
       "transport": {
         "type": "stdio"

@@ -26,7 +26,7 @@ import (
 )
 
 var (
-	version = "0.1.3"
+	version = "0.1.7"
 	commit  = "dev"
 )
 
@@ -83,15 +83,67 @@ Usage:
   ocpplint --version`)
 }
 
+const maxStdinBytes = 64 << 20
+
+func readAllCapped(r io.Reader, limit int64) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("input exceeds maximum size of %d bytes", limit)
+	}
+	return data, nil
+}
+
+// reorderFlags moves known flags (and their values for non-boolean flags) ahead of
+// positional arguments so trailing flags like `ocpplint redact a.jsonl -o b.jsonl`
+// work with Go's standard flag.FlagSet. Respects `--` terminator.
+func reorderFlags(fs *flag.FlagSet, args []string) []string {
+	type boolF interface{ IsBoolFlag() bool }
+	isBool := func(name string) bool {
+		f := fs.Lookup(name)
+		if f == nil {
+			return false
+		}
+		bf, ok := f.Value.(boolF)
+		return ok && bf.IsBoolFlag()
+	}
+	var flags, pos []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			pos = append(pos, args[i:]...)
+			break
+		}
+		if len(a) > 1 && strings.HasPrefix(a, "-") {
+			trimmed := strings.TrimLeft(a, "-")
+			if trimmed == "" {
+				pos = append(pos, a)
+				continue
+			}
+			flags = append(flags, a)
+			if !strings.Contains(trimmed, "=") && !isBool(trimmed) && i+1 < len(args) {
+				i++
+				flags = append(flags, args[i])
+			}
+			continue
+		}
+		pos = append(pos, a)
+	}
+	return append(flags, pos...)
+}
+
 func readArgOrFile(args []string, stdin io.Reader) ([]byte, error) {
 	if len(args) == 0 || args[0] == "-" {
-		return io.ReadAll(io.LimitReader(stdin, 4<<20))
+		return readAllCapped(stdin, maxStdinBytes)
 	}
 	arg := args[0]
-	if info, err := os.Stat(arg); err == nil && !info.IsDir() {
-		return os.ReadFile(arg)
+	trimmed := strings.TrimSpace(arg)
+	if strings.HasPrefix(trimmed, "[") || strings.HasPrefix(trimmed, "{") {
+		return []byte(arg), nil
 	}
-	return []byte(arg), nil
+	return os.ReadFile(arg)
 }
 
 func cmdCheck(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
@@ -99,7 +151,7 @@ func cmdCheck(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	protoFlag := fs.String("proto", "auto", "protocol hint: auto|1.6|2.0.1")
 	jsonOut := fs.Bool("json", false, "output JSON")
-	if err := fs.Parse(args); err != nil {
+	if err := fs.Parse(reorderFlags(fs, args)); err != nil {
 		return 2
 	}
 	raw, err := readArgOrFile(fs.Args(), stdin)
@@ -133,7 +185,7 @@ func cmdExplain(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("explain", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	jsonOut := fs.Bool("json", false, "output JSON")
-	if err := fs.Parse(args); err != nil {
+	if err := fs.Parse(reorderFlags(fs, args)); err != nil {
 		return 2
 	}
 	if fs.NArg() == 0 {
@@ -174,7 +226,7 @@ func cmdRedact(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	outPath := fs.String("o", "", "output file")
 	saltFlag := fs.String("salt", "", "optional redaction salt (random per invocation if omitted)")
 	jsonOut := fs.Bool("json", false, "output JSON")
-	if err := fs.Parse(args); err != nil {
+	if err := fs.Parse(reorderFlags(fs, args)); err != nil {
 		return 2
 	}
 	raw, err := readArgOrFile(fs.Args(), stdin)
@@ -219,7 +271,7 @@ func cmdNormalize(args []string, stdin io.Reader, stdout, stderr io.Writer, clie
 	useAPI := fs.Bool("api", false, "send frame to api.ocpphook.dev/v1/normalize")
 	apiBase := fs.String("base-url", envFirst("OCPPHOOK_BASE_URL", "OCPPLINT_BASE_URL", defaultAPIBase), "API base URL")
 	protoFlag := fs.String("proto", "auto", "protocol hint: auto|1.6|2.0.1")
-	if err := fs.Parse(args); err != nil {
+	if err := fs.Parse(reorderFlags(fs, args)); err != nil {
 		return 2
 	}
 	raw, err := readArgOrFile(fs.Args(), stdin)

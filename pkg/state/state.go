@@ -139,7 +139,11 @@ func (l *Linter) FeedLine(lineNo int, line []byte) {
 	case rpc.MessageTypeCall:
 		dir := dirHint
 		if dir == "" {
-			dir = inferCallDirection(msg.Action)
+			if msg.Action == "DataTransfer" && l.inFlight[DirCPToCSMS] != nil && l.inFlight[DirCSMSToCP] == nil {
+				dir = DirCSMSToCP
+			} else {
+				dir = inferCallDirection(msg.Action)
+			}
 		}
 		if prev := l.inFlight[dir]; prev != nil {
 			l.addDiag(lineNo, "error", "ERR_CONCURRENT_CALL",
@@ -148,7 +152,7 @@ func (l *Linter) FeedLine(lineNo int, line []byte) {
 		}
 		l.inFlight[dir] = &inFlightCall{uniqueID: msg.UniqueID, action: msg.Action, line: lineNo}
 
-		nf, err := rpc.NormalizeCall(l.ProtoHint, msg)
+		nf, err := rpc.NormalizeCall(l.effectiveVersion(rpc.VersionUnknown), msg)
 		if err != nil {
 			l.addDiag(lineNo, "error", "ERR_INVALID_PAYLOAD", err.Error())
 			return
@@ -157,7 +161,9 @@ func (l *Linter) FeedLine(lineNo int, line []byte) {
 			l.inFlight[dir].connKey = fmt.Sprintf("evse:%d:conn:%d", nf.EVSEID, nf.ConnectorID)
 		}
 		if nf.TransactionID != "" && (nf.EVSEID > 0 || nf.ConnectorID > 0) {
-			l.txConn[nf.TransactionID] = fmt.Sprintf("evse:%d:conn:%d", nf.EVSEID, nf.ConnectorID)
+			if _, exists := l.txConn[nf.TransactionID]; !exists || nf.ConnectorID > 0 {
+				l.txConn[nf.TransactionID] = fmt.Sprintf("evse:%d:conn:%d", nf.EVSEID, nf.ConnectorID)
+			}
 		}
 		if l.detectedVer == rpc.VersionUnknown {
 			if det := detectExplicitVersion(msg.Action, msg.Payload); det != rpc.VersionUnknown {
@@ -229,10 +235,10 @@ func (l *Linter) effectiveVersion(frameVer rpc.Version) rpc.Version {
 	if l.ProtoHint == rpc.Version16 || l.ProtoHint == rpc.Version201 {
 		return l.ProtoHint
 	}
-	if frameVer == rpc.Version16 || frameVer == rpc.Version201 {
-		return frameVer
+	if l.detectedVer == rpc.Version16 || l.detectedVer == rpc.Version201 {
+		return l.detectedVer
 	}
-	return l.detectedVer
+	return frameVer
 }
 
 func (l *Linter) checkCallErrorCode(lineNo int, code string) {
@@ -304,6 +310,15 @@ func (l *Linter) checkStatusTransition(lineNo int, nf *rpc.NormalizedFrame) {
 		l.addDiag(lineNo, "error", "ERR_INVALID_STATUS",
 			fmt.Sprintf("status %q is invalid for OCPP %s", nf.Status, verLabel(ver)))
 		return
+	}
+	if (ver == rpc.Version16 || ver == rpc.VersionUnknown) && nf.EVSEID == 0 && nf.ConnectorID == 0 {
+		switch nf.Status {
+		case "Available", "Unavailable", "Faulted":
+		default:
+			l.addDiag(lineNo, "error", "ERR_INVALID_STATUS",
+				fmt.Sprintf("status %q is invalid for OCPP 1.6 connectorId 0 (expected Available, Unavailable, or Faulted)", nf.Status))
+			return
+		}
 	}
 	key := fmt.Sprintf("evse:%d:conn:%d", nf.EVSEID, nf.ConnectorID)
 	prev, exists := l.connStates[key]
@@ -388,7 +403,7 @@ func (l *Linter) checkMeterMonotonicity(lineNo int, nf *rpc.NormalizedFrame) {
 		return
 	}
 	key := fmt.Sprintf("evse:%d:conn:%d", nf.EVSEID, nf.ConnectorID)
-	if nf.EVSEID == 0 && nf.ConnectorID == 0 && nf.TransactionID != "" {
+	if nf.TransactionID != "" && nf.ConnectorID == 0 {
 		if mapped, ok := l.txConn[nf.TransactionID]; ok {
 			key = mapped
 		}
@@ -519,6 +534,10 @@ func (l *Linter) validateProfileMeta(lineNo int, hasTargetID bool, targetID int,
 		}
 		if !hasNonEmptyRawID(txIDRaw) {
 			l.addDiag(lineNo, "error", "ERR_INVALID_CHARGING_PROFILE", "TxProfile requires transactionId")
+		}
+	case "TxDefaultProfile":
+		if !hasTargetID || targetID < 0 {
+			l.addDiag(lineNo, "error", "ERR_INVALID_CHARGING_PROFILE", "TxDefaultProfile requires connectorId/evseId >= 0")
 		}
 	case "ChargePointMaxProfile", "ChargingStationMaxProfile", "ChargingStationExternalConstraints":
 		if !hasTargetID || targetID != 0 {
@@ -691,7 +710,7 @@ func parseDir(dir, from string) Direction {
 func detectExplicitVersion(action string, payload json.RawMessage) rpc.Version {
 	switch action {
 	case "TransactionEvent", "RequestStartTransaction", "RequestStopTransaction",
-		"SetVariables", "GetVariables", "NotifyEvent", "SecurityEventNotification",
+		"SetVariables", "GetVariables", "NotifyEvent",
 		"GetBaseReport", "SetDisplayMessage", "ClearDisplayMessage", "GetDisplayMessages",
 		"NotifyDisplayMessages", "NotifyReport", "NotifyMonitoringReport",
 		"GetMonitoringReport", "GetReport", "GetTransactionStatus", "GetChargingProfiles",

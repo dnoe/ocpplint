@@ -65,6 +65,24 @@ func Run(ctx context.Context, cfg Config) (*Report, error) {
 		}
 	}
 
+	switch prof {
+	case "offline", "public", "all":
+	default:
+		return nil, fmt.Errorf("invalid profile %q (expected offline, public, or all)", cfg.Profile)
+	}
+
+	webURL := strings.TrimRight(strings.TrimSpace(cfg.WebURL), "/")
+	apiURL := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
+	if webURL == "" {
+		webURL = apiURL
+	}
+	if apiURL == "" {
+		apiURL = webURL
+	}
+	if (prof == "public" || prof == "all") && webURL == "" && apiURL == "" {
+		return nil, fmt.Errorf("profile %q requires --base-url or --web-url", prof)
+	}
+
 	rep := &Report{
 		TargetURL: strings.TrimRight(cfg.BaseURL, "/"),
 		Profile:   prof,
@@ -82,15 +100,6 @@ func Run(ctx context.Context, cfg Config) (*Report, error) {
 	}
 
 	runOfflineChecks(corpus, record)
-
-	webURL := strings.TrimRight(strings.TrimSpace(cfg.WebURL), "/")
-	apiURL := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
-	if webURL == "" {
-		webURL = apiURL
-	}
-	if apiURL == "" {
-		apiURL = webURL
-	}
 
 	if prof == "public" || prof == "all" {
 		cli := cfg.HTTPClient
@@ -286,16 +295,23 @@ func runPublicChecks(ctx context.Context, cli *http.Client, webURL string, recor
 		}
 		record(CheckResult{Name: "public_get_" + strings.Trim(p, "/"), Category: "public", Passed: ok, DurationMs: time.Since(start).Milliseconds()})
 	}
-	for _, p := range []string{"/varz", "/statusz", "/internal/cron/flush-meters"} {
+	for _, check := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/varz"},
+		{http.MethodGet, "/statusz"},
+		{http.MethodPost, "/internal/cron/flush-meters"},
+	} {
 		start := time.Now()
-		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, webURL+p, nil)
+		req, _ := http.NewRequestWithContext(ctx, check.method, webURL+check.path, nil)
 		resp, err := cli.Do(req)
 		ok := err == nil && resp.StatusCode == http.StatusForbidden
 		if resp != nil {
 			_, _ = io.Copy(io.Discard, resp.Body)
 			resp.Body.Close()
 		}
-		record(CheckResult{Name: "fail_closed_" + strings.Trim(p, "/"), Category: "public", Passed: ok, DurationMs: time.Since(start).Milliseconds()})
+		record(CheckResult{Name: "fail_closed_" + strings.Trim(check.path, "/"), Category: "public", Passed: ok, DurationMs: time.Since(start).Milliseconds()})
 	}
 	start := time.Now()
 	demoBody := []byte(`{"packet":"[2,\"1\",\"BootNotification\",{\"chargePointVendor\":\"Wallbox\",\"chargePointModel\":\"PulsarPlus\"}]"}`)

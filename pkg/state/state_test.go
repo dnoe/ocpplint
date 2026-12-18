@@ -158,3 +158,63 @@ func TestLintQuirkCountAutoDetectHeartbeatAndChargingProfileValidation(t *testin
 		}
 	}
 }
+
+func TestNIT982AutoDetectLockSecurityEventDataTransferAndEVSEWh(t *testing.T) {
+	// 1. SecurityEventNotification in 1.6 SP2 trace does not lock proto auto to 2.0.1.
+	trace16 := `[2,"s1","SecurityEventNotification",{"type":"FirmwareUpdated","timestamp":"2026-12-09T23:00:00Z"}]
+[3,"s1",{}]
+[2,"s2","StatusNotification",{"connectorId":1,"errorCode":"NoError","status":"Preparing"}]
+[3,"s2",{}]
+`
+	if rep := LintJSONL([]byte(trace16), rpc.VersionUnknown); !rep.OK || rep.Protocol != rpc.Version16 {
+		t.Fatalf("expected 1.6 SP2 trace to pass as 1.6, got OK=%v proto=%s diags=%+v", rep.OK, rep.Protocol, rep.Diagnostics)
+	}
+
+	// 2. Once locked to 2.0.1 in auto mode, subsequent 1.6 StatusNotification is rejected.
+	trace201Lock := `[2,"1","BootNotification",{"reason":"PowerUp","chargingStation":{"model":"M","vendorName":"V"}}]
+[3,"1",{"currentTime":"2026-12-09T23:00:00Z","interval":60,"status":"Accepted"}]
+[2,"2","StatusNotification",{"timestamp":"2026-12-09T23:00:01Z","connectorStatus":"Preparing","evseId":1,"connectorId":1}]
+[3,"2",{}]
+`
+	repLock := LintJSONL([]byte(trace201Lock), rpc.VersionUnknown)
+	if repLock.OK || repLock.Protocol != rpc.Version201 {
+		t.Fatalf("expected locked 2.0.1 to reject Preparing, got OK=%v proto=%s diags=%+v", repLock.OK, repLock.Protocol, repLock.Diagnostics)
+	}
+
+	// 3. Full-duplex DataTransfer while CP CALL is in flight does not trigger ERR_CONCURRENT_CALL.
+	traceDT := `[2,"cp1","Heartbeat",{}]
+[2,"csms1","DataTransfer",{"vendorId":"V","messageId":"Ping"}]
+[3,"csms1",{"status":"Accepted"}]
+[3,"cp1",{"currentTime":"2026-12-09T23:00:00Z"}]
+`
+	if rep := LintJSONL([]byte(traceDT), rpc.Version16); !rep.OK {
+		t.Fatalf("expected duplex DataTransfer to pass, got diags=%+v", rep.Diagnostics)
+	}
+
+	// 4. OCPP 2.0.1 TransactionEvent(Updated) omitting connectorId still detects Wh regression.
+	traceWh := `[2,"t1","TransactionEvent",{"eventType":"Started","timestamp":"2026-12-09T23:00:00Z","seqNo":0,"evse":{"id":1,"connectorId":1},"transactionInfo":{"transactionId":"tx-9"},"meterValue":[{"sampledValue":[{"value":5000,"measurand":"Energy.Active.Import.Register","unitOfMeasure":{"unit":"Wh"}}]}]}]
+[3,"t1",{}]
+[2,"t2","TransactionEvent",{"eventType":"Updated","timestamp":"2026-12-09T23:01:00Z","seqNo":1,"evse":{"id":1},"transactionInfo":{"transactionId":"tx-9"},"meterValue":[{"sampledValue":[{"value":4000,"measurand":"Energy.Active.Import.Register","unitOfMeasure":{"unit":"Wh"}}]}]}]
+[3,"t2",{}]
+`
+	repWh := LintJSONL([]byte(traceWh), rpc.Version201)
+	if repWh.OK {
+		t.Fatalf("expected Wh regression across evse:{id:1,connectorId:1} -> evse:{id:1} to fail")
+	}
+
+	// 5. OCPP 1.6 connectorId 0 rejects Charging status.
+	traceConn0 := `[2,"c0","StatusNotification",{"connectorId":0,"errorCode":"NoError","status":"Charging"}]
+[3,"c0",{}]
+`
+	if rep := LintJSONL([]byte(traceConn0), rpc.Version16); rep.OK {
+		t.Fatalf("expected connectorId 0 Charging to fail")
+	}
+
+	// 6. TxDefaultProfile rejects negative evseId.
+	traceTxDef := `[2,"p1","SetChargingProfile",{"evseId":-1,"chargingProfile":{"id":1,"stackLevel":0,"chargingProfilePurpose":"TxDefaultProfile","chargingProfileKind":"Relative","chargingSchedule":[{"chargingRateUnit":"A","chargingSchedulePeriod":[{"startPeriod":0,"limit":16}]}]}}]
+[3,"p1",{"status":"Accepted"}]
+`
+	if rep := LintJSONL([]byte(traceTxDef), rpc.Version201); rep.OK {
+		t.Fatalf("expected TxDefaultProfile with evseId -1 to fail")
+	}
+}

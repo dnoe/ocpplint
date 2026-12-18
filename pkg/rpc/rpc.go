@@ -415,7 +415,7 @@ func DetectVersion(hint Version, action string, payload json.RawMessage) Version
 	}
 	switch action {
 	case "TransactionEvent", "RequestStartTransaction", "RequestStopTransaction",
-		"SetVariables", "GetVariables", "NotifyEvent", "SecurityEventNotification",
+		"SetVariables", "GetVariables", "NotifyEvent",
 		"GetBaseReport", "SetDisplayMessage", "ClearDisplayMessage", "GetDisplayMessages",
 		"NotifyDisplayMessages", "NotifyReport", "NotifyMonitoringReport",
 		"GetMonitoringReport", "GetReport", "GetTransactionStatus", "GetChargingProfiles",
@@ -446,6 +446,9 @@ func DetectVersion(hint Version, action string, payload json.RawMessage) Version
 				return Version201
 			}
 			if _, ok := m["idToken"]; ok {
+				return Version201
+			}
+			if _, ok := m["customData"]; ok {
 				return Version201
 			}
 			if _, ok := m["idTag"]; ok {

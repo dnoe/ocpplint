@@ -216,7 +216,7 @@ runs:
 
         for path in files:
             checked += 1
-            proc = subprocess.run(base_cmd + [path], capture_output=True, text=True)
+            proc = subprocess.run(base_cmd + ["--", path], capture_output=True, text=True)
             data = None
             if proc.stdout.strip():
                 try:
