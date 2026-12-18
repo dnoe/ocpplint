@@ -11,6 +11,11 @@ import (
 	"github.com/dnoe/ocpplint/pkg/conformance"
 )
 
+var (
+	version = "dev"
+	commit  = "none"
+)
+
 func main() {
 	baseURL := flag.String("base-url", "", "API base URL (e.g. https://api.ocpphook.dev)")
 	webURL := flag.String("web-url", "", "Web base URL (e.g. https://ocpphook.dev)")
@@ -18,7 +23,13 @@ func main() {
 	profile := flag.String("profile", "", "offline|public|all")
 	requireAuth := flag.Bool("require-auth", false, "fail if API key missing on all profile")
 	jsonOut := flag.Bool("json", false, "output JSON")
+	showVersion := flag.Bool("version", false, "print version and exit")
 	flag.Parse()
+
+	if *showVersion {
+		fmt.Printf("ocppconform %s (%s)\n", version, commit)
+		return
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
