@@ -323,16 +323,16 @@ func normalizeJSONL(input []byte, hint rpc.Version, stdout, stderr io.Writer) in
 }
 
 type simState struct {
-	proto        rpc.Version
-	cpID         string
-	evseID       int
-	registerWh   int64
-	limitAmps    int64
-	activeTxID   string
-	activeTxNum  int64
-	nextMsgSeq   atomic.Int64
-	pendingMu    sync.Mutex
-	pendingCalls map[string]chan *rpc.Message
+	proto          rpc.Version
+	cpID           string
+	evseID         int
+	registerWh     int64
+	limitMilliAmps atomic.Int64
+	activeTxID     string
+	activeTxNum    int64
+	nextMsgSeq     atomic.Int64
+	pendingMu      sync.Mutex
+	pendingCalls   map[string]chan *rpc.Message
 }
 
 func cmdSim(args []string, stdout, stderr io.Writer) int {
@@ -374,7 +374,6 @@ func cmdSim(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "ws dial failed: %v\n", err)
 		return 2
 	}
-	defer conn.CloseWithCode(ws.CloseNormalClosure, "sim complete")
 
 	if negotiated := conn.Subprotocol(); negotiated == "ocpp1.6" {
 		ver = rpc.Version16
@@ -387,10 +386,10 @@ func cmdSim(args []string, stdout, stderr io.Writer) int {
 		cpID:         *cpID,
 		evseID:       *evseID,
 		registerWh:   10000,
-		limitAmps:    32,
 		activeTxNum:  1001,
 		pendingCalls: make(map[string]chan *rpc.Message),
 	}
+	st.limitMilliAmps.Store(32000)
 
 	var outMu sync.Mutex
 	logf := func(format string, a ...any) {
@@ -400,7 +399,9 @@ func cmdSim(args []string, stdout, stderr io.Writer) int {
 	}
 
 	errCh := make(chan error, 1)
+	readerDone := make(chan struct{})
 	go func() {
+		defer close(readerDone)
 		for {
 			raw, rerr := conn.ReadText()
 			if rerr != nil {
@@ -426,6 +427,10 @@ func cmdSim(args []string, stdout, stderr io.Writer) int {
 			}
 		}
 	}()
+	defer func() {
+		_ = conn.CloseWithCode(ws.CloseNormalClosure, "sim complete")
+		<-readerDone
+	}()
 
 	callCSMS := func(action string, payload any) (*rpc.Message, error) {
 		uid := fmt.Sprintf("sim_%d", st.nextMsgSeq.Add(1))
@@ -443,6 +448,9 @@ func cmdSim(args []string, stdout, stderr io.Writer) int {
 		select {
 		case resp := <-ch:
 			logf("-> %s [%s] <= type=%d\n", action, uid, resp.TypeID)
+			if resp.TypeID == rpc.MessageTypeCallError {
+				return resp, fmt.Errorf("CSMS CALLERROR %s: %s", resp.ErrorCode, resp.ErrorDescription)
+			}
 			return resp, nil
 		case rerr := <-errCh:
 			return nil, rerr
@@ -520,8 +528,9 @@ func cmdSim(args []string, stdout, stderr io.Writer) int {
 		}
 		switch {
 		case step == "boot":
+			var bootResp *rpc.Message
 			if ver == rpc.Version201 {
-				_, err = callCSMS("BootNotification", map[string]any{
+				bootResp, err = callCSMS("BootNotification", map[string]any{
 					"reason": "PowerUp",
 					"chargingStation": map[string]any{
 						"model":           "ocpplint-sim",
@@ -530,12 +539,20 @@ func cmdSim(args []string, stdout, stderr io.Writer) int {
 					},
 				})
 			} else {
-				_, err = callCSMS("BootNotification", map[string]any{
+				bootResp, err = callCSMS("BootNotification", map[string]any{
 					"chargePointVendor":       "IsomericaSim",
 					"chargePointModel":        "ocpplint-sim",
 					"firmwareVersion":         version,
 					"chargePointSerialNumber": "SIM-001",
 				})
+			}
+			if err == nil && bootResp != nil {
+				var br struct {
+					Status string `json:"status"`
+				}
+				if json.Unmarshal(bootResp.Payload, &br) == nil && strings.EqualFold(strings.TrimSpace(br.Status), "Rejected") {
+					err = fmt.Errorf("BootNotification rejected")
+				}
 			}
 		case step == "heartbeat":
 			_, err = callCSMS("Heartbeat", map[string]any{})
@@ -548,9 +565,20 @@ func cmdSim(args []string, stdout, stderr io.Writer) int {
 		case strings.HasPrefix(step, "auth:"):
 			tag := strings.TrimPrefix(step, "auth:")
 			if ver == rpc.Version201 {
-				_, err = callCSMS("Authorize", map[string]any{
+				var authResp *rpc.Message
+				authResp, err = callCSMS("Authorize", map[string]any{
 					"idToken": map[string]any{"idToken": tag, "type": "ISO14443"},
 				})
+				if err == nil && authResp != nil {
+					var ar struct {
+						IDTokenInfo struct {
+							Status string `json:"status"`
+						} `json:"idTokenInfo"`
+					}
+					if json.Unmarshal(authResp.Payload, &ar) == nil && ar.IDTokenInfo.Status != "" && !strings.EqualFold(ar.IDTokenInfo.Status, "Accepted") {
+						err = fmt.Errorf("Authorize rejected: %s", ar.IDTokenInfo.Status)
+					}
+				}
 				if err == nil {
 					st.activeTxID = fmt.Sprintf("tx_%d", st.activeTxNum)
 					_, err = callCSMS("TransactionEvent", map[string]any{
@@ -576,7 +604,18 @@ func cmdSim(args []string, stdout, stderr io.Writer) int {
 					seqNo++
 				}
 			} else {
-				_, err = callCSMS("Authorize", map[string]any{"idTag": tag})
+				var authResp *rpc.Message
+				authResp, err = callCSMS("Authorize", map[string]any{"idTag": tag})
+				if err == nil && authResp != nil {
+					var ar struct {
+						IDTagInfo struct {
+							Status string `json:"status"`
+						} `json:"idTagInfo"`
+					}
+					if json.Unmarshal(authResp.Payload, &ar) == nil && ar.IDTagInfo.Status != "" && !strings.EqualFold(ar.IDTagInfo.Status, "Accepted") {
+						err = fmt.Errorf("Authorize rejected: %s", ar.IDTagInfo.Status)
+					}
+				}
 				if err == nil {
 					var resp *rpc.Message
 					resp, err = callCSMS("StartTransaction", map[string]any{
@@ -598,18 +637,27 @@ func cmdSim(args []string, stdout, stderr io.Writer) int {
 				}
 			}
 		case strings.HasPrefix(step, "charge:"):
-			amps, mins := parseChargeArgs(strings.TrimPrefix(step, "charge:"), st.limitAmps)
-			if amps > st.limitAmps {
-				amps = st.limitAmps
+			limMA := st.limitMilliAmps.Load()
+			amps, mins := parseChargeArgs(strings.TrimPrefix(step, "charge:"), limMA/1000)
+			effMA := amps * 1000
+			if effMA > limMA {
+				effMA = limMA
 			}
-			// P = 240V * amps; E_wh = (240 * amps * mins) / 60 = 4 * amps * mins
-			deltaWh := int64(4) * amps * mins
-			if deltaWh <= 0 {
+			if limMA == 0 {
+				effMA = 0
+			}
+			// P = 240V * effMA / 1000; E_wh = (240 * effMA * mins) / (60 * 1000) = (4 * effMA * mins) / 1000
+			deltaWh := (int64(4) * effMA * mins) / 1000
+			if effMA > 0 && deltaWh <= 0 {
 				deltaWh = 500
 			}
 			st.registerWh += deltaWh
-			powerW := int64(240) * amps
+			powerW := (int64(240) * effMA) / 1000
 			if ver == rpc.Version16 {
+				currStr := strconv.FormatInt(effMA/1000, 10)
+				if effMA%1000 != 0 {
+					currStr = rpc.FormatScaled(effMA, 3)
+				}
 				err = sendStatus(callCSMS, ver, st.evseID, "Charging", "NoError")
 				if err == nil {
 					_, err = callCSMS("MeterValues", map[string]any{
@@ -620,13 +668,17 @@ func cmdSim(args []string, stdout, stderr io.Writer) int {
 							"sampledValue": []map[string]any{
 								{"value": strconv.FormatInt(st.registerWh, 10), "measurand": "Energy.Active.Import.Register", "unit": "Wh"},
 								{"value": strconv.FormatInt(powerW, 10), "measurand": "Power.Active.Import", "unit": "W"},
-								{"value": strconv.FormatInt(amps, 10), "measurand": "Current.Import", "unit": "A"},
+								{"value": currStr, "measurand": "Current.Import", "unit": "A"},
 								{"value": "240", "measurand": "Voltage", "unit": "V"},
 							},
 						}},
 					})
 				}
 			} else {
+				currSample := map[string]any{"value": effMA / 1000, "measurand": "Current.Import", "unitOfMeasure": map[string]any{"unit": "A"}}
+				if effMA%1000 != 0 {
+					currSample = map[string]any{"value": effMA, "measurand": "Current.Import", "unitOfMeasure": map[string]any{"unit": "A", "multiplier": -3}}
+				}
 				_, err = callCSMS("TransactionEvent", map[string]any{
 					"eventType":     "Updated",
 					"timestamp":     time.Now().UTC().Format(time.RFC3339),
@@ -642,7 +694,7 @@ func cmdSim(args []string, stdout, stderr io.Writer) int {
 						"sampledValue": []map[string]any{
 							{"value": st.registerWh, "measurand": "Energy.Active.Import.Register", "unitOfMeasure": map[string]any{"unit": "Wh"}},
 							{"value": powerW, "measurand": "Power.Active.Import", "unitOfMeasure": map[string]any{"unit": "W"}},
-							{"value": amps, "measurand": "Current.Import", "unitOfMeasure": map[string]any{"unit": "A"}},
+							currSample,
 							{"value": 240, "measurand": "Voltage", "unitOfMeasure": map[string]any{"unit": "V"}},
 						},
 					}},
@@ -686,6 +738,9 @@ func cmdSim(args []string, stdout, stderr io.Writer) int {
 					err = sendStatus(callCSMS, ver, st.evseID, "Available", "NoError")
 				}
 			}
+		default:
+			fmt.Fprintf(stderr, "unknown sim flow step %q\n", step)
+			return 2
 		}
 		if err != nil {
 			fmt.Fprintf(stderr, "sim step %q error: %v\n", step, err)
@@ -808,27 +863,60 @@ func (s *simState) applySimChargingProfile(raw json.RawMessage) {
 	}
 	if p.CSChargingProfiles != nil && p.CSChargingProfiles.ChargingSchedule != nil &&
 		len(p.CSChargingProfiles.ChargingSchedule.ChargingSchedulePeriod) > 0 {
-		n, err := rpc.ParseDecimalScaled(p.CSChargingProfiles.ChargingSchedule.ChargingSchedulePeriod[0].Limit.String(), 0)
-		if err == nil && n > 0 {
-			if p.CSChargingProfiles.ChargingSchedule.ChargingRateUnit == "W" {
-				s.limitAmps = n / 240
+		n, err := parseDecimalFloorMilli(p.CSChargingProfiles.ChargingSchedule.ChargingSchedulePeriod[0].Limit.String())
+		if err == nil && n >= 0 {
+			if strings.EqualFold(p.CSChargingProfiles.ChargingSchedule.ChargingRateUnit, "W") {
+				s.limitMilliAmps.Store(n / 240)
 			} else {
-				s.limitAmps = n
+				s.limitMilliAmps.Store(n)
 			}
 		}
 	}
 	if p.ChargingProfile != nil && len(p.ChargingProfile.ChargingSchedule) > 0 &&
 		len(p.ChargingProfile.ChargingSchedule[0].ChargingSchedulePeriod) > 0 {
 		sched := p.ChargingProfile.ChargingSchedule[0]
-		n, err := rpc.ParseDecimalScaled(sched.ChargingSchedulePeriod[0].Limit.String(), 0)
-		if err == nil && n > 0 {
-			if sched.ChargingRateUnit == "W" {
-				s.limitAmps = n / 240
+		n, err := parseDecimalFloorMilli(sched.ChargingSchedulePeriod[0].Limit.String())
+		if err == nil && n >= 0 {
+			if strings.EqualFold(sched.ChargingRateUnit, "W") {
+				s.limitMilliAmps.Store(n / 240)
 			} else {
-				s.limitAmps = n
+				s.limitMilliAmps.Store(n)
 			}
 		}
 	}
+}
+
+func parseDecimalFloorMilli(raw string) (int64, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, fmt.Errorf("empty decimal")
+	}
+	if strings.HasPrefix(s, "-") {
+		return 0, fmt.Errorf("negative limit %q", s)
+	}
+	s = strings.TrimPrefix(s, "+")
+	wholeStr, fracStr, hasDot := strings.Cut(s, ".")
+	if hasDot && strings.ContainsRune(fracStr, '.') {
+		return 0, fmt.Errorf("invalid decimal %q", raw)
+	}
+	if wholeStr == "" {
+		wholeStr = "0"
+	}
+	whole, err := strconv.ParseInt(wholeStr, 10, 64)
+	if err != nil {
+		return 0, err
+	}
+	if len(fracStr) > 3 {
+		fracStr = fracStr[:3]
+	}
+	for len(fracStr) < 3 {
+		fracStr += "0"
+	}
+	frac, err := strconv.ParseInt(fracStr, 10, 64)
+	if err != nil {
+		return 0, err
+	}
+	return whole*1000 + frac, nil
 }
 
 func parseChargeArgs(s string, defaultAmps int64) (amps, mins int64) {

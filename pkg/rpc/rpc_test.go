@@ -340,3 +340,97 @@ func TestSoCAndTemperatureMultiplierAndCelciusSpelling(t *testing.T) {
 		t.Fatalf("Temperature Celcius with multiplier=-1 got %d, want 2540", nf.Metrics.TempCX100)
 	}
 }
+
+func TestNIT980Fixes(t *testing.T) {
+	// 1. OCPP 1.6 string value is valid schema (no coerced_string_measurand), SignedData string is not flagged either,
+	// whereas OCPP 1.6 numeric value records coerced_numeric_measurand and OCPP 2.0.1 string value records coerced_string_measurand.
+	raw16Str := []byte(`[2,"m1","MeterValues",{"connectorId":1,"meterValue":[{"timestamp":"2026-12-09T23:02:00Z","sampledValue":[{"value":"1500","measurand":"Energy.Active.Import.Register","unit":"Wh"},{"value":"OCMF|{\"FV\":\"1.0\"}|{}","measurand":"Energy.Active.Import.Register","format":"SignedData"}]}]}]`)
+	msg16Str, err := ParseMessage(raw16Str)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nf16Str, err := NormalizeCall(Version16, msg16Str)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if slices.Contains(nf16Str.QuirksRepaired, "coerced_string_measurand") {
+		t.Fatalf("OCPP 1.6 string measurand must not flag coerced_string_measurand: %v", nf16Str.QuirksRepaired)
+	}
+
+	raw16Num := []byte(`[2,"m2","MeterValues",{"connectorId":1,"meterValue":[{"timestamp":"2026-12-09T23:02:00Z","sampledValue":[{"value":1500,"measurand":"Energy.Active.Import.Register","unit":"Wh"}]}]}]`)
+	msg16Num, _ := ParseMessage(raw16Num)
+	nf16Num, err := NormalizeCall(Version16, msg16Num)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(nf16Num.QuirksRepaired, "coerced_numeric_measurand") {
+		t.Fatalf("expected coerced_numeric_measurand for OCPP 1.6 numeric value, got %v", nf16Num.QuirksRepaired)
+	}
+
+	// 2. RFC3339 offset/lowercase-z timestamps must not trigger repaired_non_iso_timestamp; space+TZ must repair; sub-second order preserved.
+	for _, ts := range []string{"2026-12-09T18:40:04-05:00", "2026-12-09T23:40:04+00:00", "2026-12-09T23:40:04z"} {
+		norm, repaired, err := RepairTimestamp(ts)
+		if err != nil || repaired || norm != "2026-12-09T23:40:04Z" {
+			t.Fatalf("RepairTimestamp(%q) = (%q, %v, %v), want (2026-12-09T23:40:04Z, false, nil)", ts, norm, repaired, err)
+		}
+	}
+	for _, ts := range []string{"2026-12-09 23:40:04Z", "2026-12-09 23:40:04z", "2026-12-09 23:40:04+01:00"} {
+		norm, repaired, err := RepairTimestamp(ts)
+		if err != nil || !repaired || norm == "" {
+			t.Fatalf("RepairTimestamp(%q) = (%q, %v, %v), want repaired=true", ts, norm, repaired, err)
+		}
+	}
+
+	rawSubSec := []byte(`[2,"ss1","MeterValues",{"connectorId":1,"meterValue":[{"timestamp":"2026-12-09T23:40:05.900Z","sampledValue":[{"value":"1010","measurand":"Energy.Active.Import.Register","unit":"Wh"}]},{"timestamp":"2026-12-09T23:40:05.100Z","sampledValue":[{"value":"1000","measurand":"Energy.Active.Import.Register","unit":"Wh"}]}]}]`)
+	msgSub, _ := ParseMessage(rawSubSec)
+	nfSub, err := NormalizeCall(Version16, msgSub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if nfSub.Metrics.EnergyRegisterWh != 1010 {
+		t.Fatalf("sub-second latest EnergyRegisterWh = %d, want 1010", nfSub.Metrics.EnergyRegisterWh)
+	}
+
+	// 3. Hertz unit and Fahrenheit rounding + overflow safety.
+	if f, err := ConvertFrequencyMillihertz("50.05", "Hertz"); err != nil || f != 50050 {
+		t.Fatalf("ConvertFrequencyMillihertz(Hertz) = %d, %v", f, err)
+	}
+	if tc, err := ConvertTempCx100("32.5", "Fahrenheit"); err != nil || tc != 28 {
+		t.Fatalf("ConvertTempCx100(32.5 F) = %d, want 28, err=%v", tc, err)
+	}
+	if tc, err := ConvertTempCx100("92233720368547758", "Fahrenheit"); err != nil || tc < 0 {
+		t.Fatalf("ConvertTempCx100(large F) = %d, %v", tc, err)
+	}
+
+	// 4. Interval & phased power sums do not wrap negative on overflow.
+	rawOvf := []byte(`[2,"ov1","MeterValues",{"connectorId":1,"meterValue":[{"timestamp":"2026-12-09T23:40:05Z","sampledValue":[{"value":"9223372036854775000","measurand":"Energy.Active.Import.Interval","unit":"Wh"},{"value":"5000","measurand":"Energy.Active.Import.Interval","unit":"Wh"},{"value":"9223372036854775000","measurand":"Power.Active.Import","phase":"L1","unit":"mW"},{"value":"5000","measurand":"Power.Active.Import","phase":"L2","unit":"mW"}]}]}]`)
+	msgOvf, _ := ParseMessage(rawOvf)
+	nfOvf, err := NormalizeCall(Version16, msgOvf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if nfOvf.Metrics.SessionEnergyWh < 0 || nfOvf.Metrics.PowerActiveImportMw < 0 {
+		t.Fatalf("overflow wrapped negative: session=%d power=%d", nfOvf.Metrics.SessionEnergyWh, nfOvf.Metrics.PowerActiveImportMw)
+	}
+
+	// 5. BuildCall* validates uniqueId 1..36 and rejects non-object payloads.
+	longID := "1234567890123456789012345678901234567"
+	if _, err := BuildCall(longID, "Heartbeat", nil); err == nil {
+		t.Fatal("expected BuildCall to reject >36 char uniqueId")
+	}
+	if _, err := BuildCallResult("", nil); err == nil {
+		t.Fatal("expected BuildCallResult to reject empty uniqueId")
+	}
+	if _, err := BuildCallError(longID, "GenericError", "d", nil); err == nil {
+		t.Fatal("expected BuildCallError to reject >36 char uniqueId")
+	}
+	if _, err := BuildCall("u1", "Heartbeat", []int{1, 2}); err == nil {
+		t.Fatal("expected BuildCall to reject array payload")
+	}
+	if _, err := BuildCallResult("u1", "string-payload"); err == nil {
+		t.Fatal("expected BuildCallResult to reject string payload")
+	}
+	if _, err := BuildCallError("u1", "GenericError", "d", []string{"bad"}); err == nil {
+		t.Fatal("expected BuildCallError to reject array details")
+	}
+}

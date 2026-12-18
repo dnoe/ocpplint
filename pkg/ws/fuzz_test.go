@@ -112,9 +112,9 @@ func FuzzWSFrameRead(f *testing.F) {
 			conn:        mc,
 			br:          bufio.NewReaderSize(mc, 4096),
 			isServer:    isServer,
-			maxFrame:    maxFrame,
 			fragTimeout: time.Second,
 		}
+		c.SetMaxFrameSize(maxFrame)
 		c.brRef.Store(1)
 
 		for range 8 {
@@ -146,9 +146,9 @@ func FuzzWSFrameRead(f *testing.F) {
 					conn:        mc2,
 					br:          bufio.NewReaderSize(mc2, 4096),
 					isServer:    true,
-					maxFrame:    maxFrame,
 					fragTimeout: time.Second,
 				}
+				c2.SetMaxFrameSize(maxFrame)
 				c2.brRef.Store(1)
 				if _, _, err := c2.ReadMessage(); err == nil {
 					t.Fatalf("server accepted unmasked (%v) or non-zero RSV (%d) frame", !masked, rsv)

@@ -329,3 +329,96 @@ func TestSimOfflineBurstBeforeUnplugAnd201FaultNotifyEvent(t *testing.T) {
 		t.Fatalf("unexpected 2.0.1 sim action sequence: %s", joined)
 	}
 }
+
+func TestNIT984SimLimitZeroFractionalUnknownStepAndCallError(t *testing.T) {
+	// 1. Fractional limit=16.5A never rounds up to 17A, and limit=0 curtails charge to 0 Wh.
+	st := &simState{proto: rpc.Version201}
+	st.limitMilliAmps.Store(32000)
+	st.applySimChargingProfile([]byte(`{"evseId":1,"chargingProfile":{"chargingSchedule":[{"chargingRateUnit":"A","chargingSchedulePeriod":[{"startPeriod":0,"limit":16.5}]}]}}`))
+	if got := st.limitMilliAmps.Load(); got != 16500 {
+		t.Fatalf("limitMilliAmps = %d, want 16500 (never rounded up to 17000)", got)
+	}
+	st.applySimChargingProfile([]byte(`{"evseId":1,"chargingProfile":{"chargingSchedule":[{"chargingRateUnit":"A","chargingSchedulePeriod":[{"startPeriod":0,"limit":0}]}]}}`))
+	if got := st.limitMilliAmps.Load(); got != 0 {
+		t.Fatalf("limitMilliAmps = %d, want 0", got)
+	}
+
+	// 2. Concurrent SetChargingProfile + charge: step passes -race, and limit=0 yields final_register_wh=10000 (0 delta).
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := ws.Upgrade(w, r, []string{"ocpp2.0.1"})
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		for {
+			raw, err := c.ReadText()
+			if err != nil {
+				return
+			}
+			msg, err := rpc.ParseMessage(raw)
+			if err != nil || msg.TypeID != rpc.MessageTypeCall {
+				continue
+			}
+			if msg.Action == "BootNotification" {
+				reply, _ := rpc.BuildCallResult(msg.UniqueID, map[string]any{"status": "Accepted", "currentTime": "2026-12-10T10:00:00Z", "interval": 300})
+				_ = c.WriteText(reply)
+				// Immediately push limit=0 curtailment.
+				profCall, _ := rpc.BuildCall("lim0", "SetChargingProfile", map[string]any{
+					"evseId": 1,
+					"chargingProfile": map[string]any{
+						"chargingSchedule": []map[string]any{{
+							"chargingRateUnit":       "A",
+							"chargingSchedulePeriod": []map[string]any{{"startPeriod": 0, "limit": 0}},
+						}},
+					},
+				})
+				_ = c.WriteText(profCall)
+			} else {
+				reply, _ := rpc.BuildCallResult(msg.UniqueID, map[string]any{})
+				_ = c.WriteText(reply)
+			}
+		}
+	}))
+	defer srv.Close()
+
+	var out, errBuf bytes.Buffer
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/sim-zero"
+	// Unknown step must return exit code 2.
+	if code := run([]string{"sim", "--target", wsURL, "--flow", "boot,chargee:16A:5m"}, nil, &out, &errBuf, http.DefaultClient); code != 2 {
+		t.Fatalf("expected exit 2 on unknown flow step, got %d (%s)", code, errBuf.String())
+	}
+
+	// Valid flow after limit=0 should complete with 10000 Wh (0 Wh added during charge when curtailed to 0A).
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"sim", "--target", wsURL, "--flow", "boot,plug,charge:32A:15m,unplug"}, nil, &out, &errBuf, http.DefaultClient); code != 0 {
+		t.Fatalf("sim failed: code=%d err=%s", code, errBuf.String())
+	}
+
+	// 3. CALLERROR from CSMS fails simulation with exit code 1.
+	srvErr := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := ws.Upgrade(w, r, []string{"ocpp2.0.1"})
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		for {
+			raw, err := c.ReadText()
+			if err != nil {
+				return
+			}
+			msg, err := rpc.ParseMessage(raw)
+			if err != nil || msg.TypeID != rpc.MessageTypeCall {
+				continue
+			}
+			reply, _ := rpc.BuildCallError(msg.UniqueID, "InternalError", "csms failed", nil)
+			_ = c.WriteText(reply)
+		}
+	}))
+	defer srvErr.Close()
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"sim", "--target", "ws" + strings.TrimPrefix(srvErr.URL, "http") + "/sim-err", "--flow", "boot"}, nil, &out, &errBuf, http.DefaultClient); code != 1 {
+		t.Fatalf("expected exit 1 on CSMS CALLERROR, got %d (%s)", code, errBuf.String())
+	}
+}

@@ -10,15 +10,21 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"regexp"
 	"strings"
 )
 
 var (
 	authHeaderRe = regexp.MustCompile(`(?i)(Authorization\s*:\s*(?:Basic|Bearer)\s+)([^\s"']+)`)
-	basicURLRe   = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://[^:\s/"']+:)([^@\s/"']+)(@)`)
+	basicURLRe   = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://[^:\s/"']*:)([^@\s/"']+)(@)`)
 	vinRe        = regexp.MustCompile(`\b[A-HJ-NPR-Z0-9]{17}\b`)
 	macRe        = regexp.MustCompile(`\b(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}\b`)
+
+	rawJSONTagKeyRe = regexp.MustCompile(`(?i)("(?:idTag|parentIdTag|idToken|additionalIdToken|customerIdentifier|evccId)"\s*:\s*")((?:\\.|[^"\\])*)(")`)
+	rawJSONSecKeyRe = regexp.MustCompile(`(?i)("(?:chargePointSerialNumber|chargeBoxSerialNumber|meterSerialNumber|serialNumber|iccid|imsi|vin|macAddress|mac|emaid|password|authorization|basicAuth|authorizationKey|basicAuthPassword|apnPassword|wifiPassword|wlanPassword|simPin)"\s*:\s*")((?:\\.|[^"\\])*)(")`)
+	rawCfgValRe     = regexp.MustCompile(`(?i)("(?:key|name)"\s*:\s*"([^"]+)"[^}\]]*?"(?:attributeValue|value)"\s*:\s*")((?:\\.|[^"\\])*)(")`)
+	rawOCMFKeyRe    = regexp.MustCompile(`("(?:ID|GS|MS)"\s*:\s*")((?:\\.|[^"\\])*)(")`)
 )
 
 // RedactTrace scrubs PII/secrets across a multi-line .jsonl trace or single OCPP-J frame
@@ -31,20 +37,25 @@ func RedactTrace(input []byte) []byte {
 // RedactTraceWithSalt scrubs PII/secrets across a trace using an explicit salt.
 func RedactTraceWithSalt(input []byte, salt string) []byte {
 	var out bytes.Buffer
-	scanner := bufio.NewScanner(bytes.NewReader(input))
-	scanner.Buffer(make([]byte, 0, 64*1024), 4<<20)
-	first := true
-	for scanner.Scan() {
-		if !first {
-			out.WriteByte('\n')
+	reader := bufio.NewReaderSize(bytes.NewReader(input), 64*1024)
+	for {
+		chunk, err := reader.ReadBytes('\n')
+		if len(chunk) > 0 {
+			hadNL := chunk[len(chunk)-1] == '\n'
+			line := bytes.TrimSuffix(chunk, []byte("\n"))
+			line = bytes.TrimSuffix(line, []byte("\r"))
+			redacted := RedactLineWithSalt(line, salt)
+			out.Write(redacted)
+			if hadNL {
+				out.WriteByte('\n')
+			}
 		}
-		first = false
-		line := scanner.Bytes()
-		redacted := RedactLineWithSalt(line, salt)
-		out.Write(redacted)
-	}
-	if len(input) > 0 && input[len(input)-1] == '\n' {
-		out.WriteByte('\n')
+		if err != nil {
+			if err == io.EOF {
+				break
+			}
+			break
+		}
 	}
 	return out.Bytes()
 }
@@ -63,8 +74,7 @@ func RedactLineWithSalt(line []byte, salt string) []byte {
 
 	// Scrub raw HTTP Authorization headers or embedded URL passwords first if not JSON.
 	if trimmed[0] != '[' && trimmed[0] != '{' {
-		s := authHeaderRe.ReplaceAllString(string(trimmed), `${1}[REDACTED]`)
-		s = basicURLRe.ReplaceAllString(s, `${1}[REDACTED]${3}`)
+		s := scrubInlineURLAndAuth(string(trimmed))
 		s = macRe.ReplaceAllString(s, "XX:XX:XX:XX:XX:XX")
 		return []byte(s)
 	}
@@ -73,17 +83,65 @@ func RedactLineWithSalt(line []byte, salt string) []byte {
 	dec := json.NewDecoder(bytes.NewReader(trimmed))
 	dec.UseNumber()
 	if err := dec.Decode(&decoded); err != nil {
-		s := authHeaderRe.ReplaceAllString(string(trimmed), `${1}[REDACTED]`)
-		s = basicURLRe.ReplaceAllString(s, `${1}[REDACTED]${3}`)
-		return []byte(s)
+		return []byte(scrubRawFallback(string(trimmed), salt))
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return []byte(scrubRawFallback(string(trimmed), salt))
 	}
 
 	scrubValue(decoded, "", salt)
 	b, err := json.Marshal(decoded)
 	if err != nil {
-		return trimmed
+		return []byte(scrubRawFallback(string(trimmed), salt))
 	}
 	return b
+}
+
+func scrubRawFallback(s, salt string) string {
+	s = scrubInlineURLAndAuth(s)
+	s = rawJSONTagKeyRe.ReplaceAllStringFunc(s, func(m string) string {
+		parts := rawJSONTagKeyRe.FindStringSubmatch(m)
+		if len(parts) != 4 || parts[2] == "" {
+			return m
+		}
+		return parts[1] + maskToken("TAG", parts[2], salt) + parts[3]
+	})
+	s = rawJSONSecKeyRe.ReplaceAllStringFunc(s, func(m string) string {
+		parts := rawJSONSecKeyRe.FindStringSubmatch(m)
+		if len(parts) != 4 || parts[2] == "" {
+			return m
+		}
+		return parts[1] + maskToken("SEC", parts[2], salt) + parts[3]
+	})
+	s = rawCfgValRe.ReplaceAllStringFunc(s, func(m string) string {
+		parts := rawCfgValRe.FindStringSubmatch(m)
+		if len(parts) != 5 || parts[3] == "" || !isSecretConfigKey(parts[2]) {
+			return m
+		}
+		return parts[1] + maskToken("SEC", parts[3], salt) + parts[4]
+	})
+	if strings.Contains(s, "OCMF|") || strings.Contains(s, "ocmf|") {
+		s = rawOCMFKeyRe.ReplaceAllStringFunc(s, func(m string) string {
+			parts := rawOCMFKeyRe.FindStringSubmatch(m)
+			if len(parts) != 4 || parts[2] == "" {
+				return m
+			}
+			prefix := "SEC"
+			if strings.Contains(parts[1], `"ID"`) {
+				prefix = "TAG"
+			}
+			return parts[1] + maskToken(prefix, parts[2], salt) + parts[3]
+		})
+	}
+	s = macRe.ReplaceAllString(s, "XX:XX:XX:XX:XX:XX")
+	s = vinRe.ReplaceAllStringFunc(s, func(m string) string {
+		if hasASCIIAlpha(m) {
+			return maskToken("VIN", m, salt)
+		}
+		return m
+	})
+	return s
 }
 
 func scrubInlineURLAndAuth(s string) string {
@@ -92,12 +150,60 @@ func scrubInlineURLAndAuth(s string) string {
 	return s
 }
 
+func scrubOCMF(s, salt string) string {
+	trimmed := strings.TrimSpace(s)
+	if len(trimmed) < 5 || !strings.EqualFold(trimmed[:5], "OCMF|") {
+		return s
+	}
+	rest := trimmed[5:]
+	lastPipe := strings.LastIndexByte(rest, '|')
+	payloadStr := rest
+	sigSuffix := ""
+	if lastPipe >= 0 {
+		payloadStr = rest[:lastPipe]
+		sigSuffix = rest[lastPipe:]
+	}
+	var obj map[string]any
+	dec := json.NewDecoder(strings.NewReader(payloadStr))
+	dec.UseNumber()
+	if err := dec.Decode(&obj); err == nil && obj != nil {
+		if id, ok := obj["ID"].(string); ok && id != "" {
+			obj["ID"] = maskToken("TAG", id, salt)
+		}
+		if gs, ok := obj["GS"].(string); ok && gs != "" {
+			obj["GS"] = maskToken("SEC", gs, salt)
+		}
+		if ms, ok := obj["MS"].(string); ok && ms != "" {
+			obj["MS"] = maskToken("SEC", ms, salt)
+		}
+		if b, merr := json.Marshal(obj); merr == nil {
+			return "OCMF|" + string(b) + sigSuffix
+		}
+	}
+	scrubbed := rawOCMFKeyRe.ReplaceAllStringFunc(payloadStr, func(m string) string {
+		parts := rawOCMFKeyRe.FindStringSubmatch(m)
+		if len(parts) != 4 || parts[2] == "" {
+			return m
+		}
+		prefix := "SEC"
+		if strings.Contains(parts[1], `"ID"`) {
+			prefix = "TAG"
+		}
+		return parts[1] + maskToken(prefix, parts[2], salt) + parts[3]
+	})
+	return "OCMF|" + scrubbed + sigSuffix
+}
+
 func scrubValue(v any, parentKey, salt string) {
 	switch val := v.(type) {
 	case []any:
 		for i, elem := range val {
 			if s, ok := elem.(string); ok {
-				val[i] = scrubInlineURLAndAuth(s)
+				s = scrubInlineURLAndAuth(s)
+				if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(s)), "OCMF|") {
+					s = scrubOCMF(s, salt)
+				}
+				val[i] = s
 				continue
 			}
 			scrubValue(elem, parentKey, salt)
@@ -133,16 +239,26 @@ func scrubValue(v any, parentKey, salt string) {
 		for k, child := range val {
 			kl := strings.ToLower(k)
 			switch kl {
-			case "idtag", "parentidtag", "idtoken", "additionalidtoken":
+			case "idtag", "parentidtag", "idtoken", "additionalidtoken", "customeridentifier", "evccid":
 				if s, ok := child.(string); ok && s != "" {
 					val[k] = maskToken("TAG", s, salt)
 					continue
 				}
 			case "chargepointserialnumber", "chargeboxserialnumber", "meterserialnumber", "serialnumber",
 				"iccid", "imsi", "vin", "macaddress", "mac", "emaid", "password",
-				"authorization", "basicauth", "authorizationkey", "basicauthpassword", "apnpassword":
+				"authorization", "basicauth", "authorizationkey", "basicauthpassword", "apnpassword",
+				"wifipassword", "wlanpassword", "simpin":
 				if s, ok := child.(string); ok && s != "" {
 					val[k] = maskToken("SEC", s, salt)
+					continue
+				}
+			case "signedmeterdata":
+				if s, ok := child.(string); ok && s != "" {
+					if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(s)), "OCMF|") {
+						val[k] = scrubOCMF(s, salt)
+					} else {
+						val[k] = maskToken("SEC", s, salt)
+					}
 					continue
 				}
 			}
@@ -150,6 +266,9 @@ func scrubValue(v any, parentKey, salt string) {
 			if kl == "value" && !skipValueScrub {
 				if s, ok := child.(string); ok {
 					s = scrubInlineURLAndAuth(s)
+					if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(s)), "OCMF|") {
+						s = scrubOCMF(s, salt)
+					}
 					// Scrub if it looks like a MAC address or VIN (with >= 1 alpha char) in a string value,
 					// otherwise keep numeric strings (including 17-digit Wh registers) intact.
 					if macRe.MatchString(s) {
@@ -168,7 +287,11 @@ func scrubValue(v any, parentKey, salt string) {
 				}
 			}
 			if s, ok := child.(string); ok {
-				val[k] = scrubInlineURLAndAuth(s)
+				s = scrubInlineURLAndAuth(s)
+				if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(s)), "OCMF|") {
+					s = scrubOCMF(s, salt)
+				}
+				val[k] = s
 				continue
 			}
 			scrubValue(child, kl, salt)
@@ -178,7 +301,10 @@ func scrubValue(v any, parentKey, salt string) {
 
 func isSecretConfigKey(name string) bool {
 	switch strings.ToLower(strings.TrimSpace(name)) {
-	case "authorizationkey", "basicauthpassword":
+	case "authorizationkey", "basicauthpassword", "apnpassword", "password",
+		"wifipassword", "wlanpassword", "simpin", "iccid", "imsi", "vin",
+		"macaddress", "mac", "serialnumber", "chargepointserialnumber",
+		"chargeboxserialnumber", "meterserialnumber":
 		return true
 	default:
 		return false

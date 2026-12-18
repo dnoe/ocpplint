@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
+	"math/big"
 	"strconv"
 	"strings"
 	"time"
@@ -342,6 +344,12 @@ func normalizeJSONObject(raw json.RawMessage) json.RawMessage {
 
 // BuildCall builds an OCPP-J CALL frame [2, uniqueId, action, payload].
 func BuildCall(uniqueID, action string, payload any) ([]byte, error) {
+	if len(uniqueID) == 0 || len(uniqueID) > 36 {
+		return nil, fmt.Errorf("%w: uniqueId length must be 1..36, got %d", ErrInvalidFrame, len(uniqueID))
+	}
+	if strings.TrimSpace(action) == "" {
+		return nil, fmt.Errorf("%w: empty action", ErrInvalidFrame)
+	}
 	pRaw, err := marshalPayload(payload)
 	if err != nil {
 		return nil, err
@@ -351,6 +359,9 @@ func BuildCall(uniqueID, action string, payload any) ([]byte, error) {
 
 // BuildCallResult builds an OCPP-J CALLRESULT frame [3, uniqueId, payload].
 func BuildCallResult(uniqueID string, payload any) ([]byte, error) {
+	if len(uniqueID) == 0 || len(uniqueID) > 36 {
+		return nil, fmt.Errorf("%w: uniqueId length must be 1..36, got %d", ErrInvalidFrame, len(uniqueID))
+	}
 	pRaw, err := marshalPayload(payload)
 	if err != nil {
 		return nil, err
@@ -360,6 +371,12 @@ func BuildCallResult(uniqueID string, payload any) ([]byte, error) {
 
 // BuildCallError builds an OCPP-J CALLERROR frame [4, uniqueId, errorCode, errorDescription, errorDetails].
 func BuildCallError(uniqueID, errorCode, errorDescription string, details any) ([]byte, error) {
+	if len(uniqueID) == 0 || len(uniqueID) > 36 {
+		return nil, fmt.Errorf("%w: uniqueId length must be 1..36, got %d", ErrInvalidFrame, len(uniqueID))
+	}
+	if strings.TrimSpace(errorCode) == "" {
+		return nil, fmt.Errorf("%w: empty errorCode", ErrInvalidFrame)
+	}
 	dRaw, err := marshalPayload(details)
 	if err != nil {
 		return nil, err
@@ -371,14 +388,24 @@ func marshalPayload(v any) (json.RawMessage, error) {
 	if v == nil {
 		return json.RawMessage(`{}`), nil
 	}
+	var raw json.RawMessage
 	if r, ok := v.(json.RawMessage); ok {
-		return normalizeJSONObject(r), nil
+		raw = r
+	} else {
+		b, err := json.Marshal(v)
+		if err != nil {
+			return nil, err
+		}
+		raw = b
 	}
-	b, err := json.Marshal(v)
+	obj, _, err := normalizeJSONObjectStrict(raw)
 	if err != nil {
 		return nil, err
 	}
-	return normalizeJSONObject(b), nil
+	if !json.Valid(obj) {
+		return nil, fmt.Errorf("%w: invalid JSON payload object", ErrInvalidFrame)
+	}
+	return obj, nil
 }
 
 // DetectVersion infers OCPP 1.6 vs 2.0.1 from action name and payload shape.
@@ -677,7 +704,7 @@ func applyMeterValues(mvList []meterValueRaw, m *Metrics, nf *NormalizedFrame, t
 		hasMVTS := false
 		if mv.Timestamp != "" {
 			if normTS, repaired, err := RepairTimestamp(mv.Timestamp); err == nil {
-				if parsedTS, perr := time.Parse(time.RFC3339, normTS); perr == nil {
+				if parsedTS, perr := time.Parse(time.RFC3339Nano, normTS); perr == nil {
 					mvTS = parsedTS
 					hasMVTS = true
 					if !topLevelHasTS && (!hasBestTS || !parsedTS.Before(bestTS)) {
@@ -698,8 +725,12 @@ func applyMeterValues(mvList []meterValueRaw, m *Metrics, nf *NormalizedFrame, t
 			if !ok {
 				continue
 			}
-			if isStr {
-				addQuirk("coerced_string_measurand")
+			noteMeasurandQuirk := func() {
+				if nf.OCPPVersion == Version201 && isStr {
+					addQuirk("coerced_string_measurand")
+				} else if nf.OCPPVersion == Version16 && !isStr {
+					addQuirk("coerced_numeric_measurand")
+				}
 			}
 
 			unit := strings.TrimSpace(sv.Unit)
@@ -727,6 +758,7 @@ func applyMeterValues(mvList []meterValueRaw, m *Metrics, nf *NormalizedFrame, t
 					addQuirk("defaulted_missing_unit")
 				}
 				if v, err := ConvertEnergyWhWithMultiplier(valStr, unit, multiplier); err == nil {
+					noteMeasurandQuirk()
 					prio := energyRegisterContextPriority(nf.EventType, sv.Context)
 					replace := false
 					if !m.HasEnergyRegister || prio > bestRegPrio {
@@ -760,11 +792,12 @@ func applyMeterValues(mvList []meterValueRaw, m *Metrics, nf *NormalizedFrame, t
 					unit = "Wh"
 				}
 				if v, err := ConvertEnergyWhWithMultiplier(valStr, unit, multiplier); err == nil {
+					noteMeasurandQuirk()
 					if !m.HasSessionEnergy {
 						m.HasSessionEnergy = true
 						m.SessionEnergyWh = v
 					} else {
-						m.SessionEnergyWh += v
+						m.SessionEnergyWh = saturatingAddInt64(m.SessionEnergyWh, v)
 					}
 				}
 			case "Power.Active.Import":
@@ -773,6 +806,7 @@ func applyMeterValues(mvList []meterValueRaw, m *Metrics, nf *NormalizedFrame, t
 					addQuirk("defaulted_missing_unit")
 				}
 				if v, err := ConvertPowerMilliwattsWithMultiplier(valStr, unit, multiplier); err == nil {
+					noteMeasurandQuirk()
 					if phase == "" {
 						hasUnphasedPower = true
 						m.HasPowerActive = true
@@ -790,6 +824,7 @@ func applyMeterValues(mvList []meterValueRaw, m *Metrics, nf *NormalizedFrame, t
 					unit = "A"
 				}
 				if v, err := ConvertCurrentMilliampsWithMultiplier(valStr, unit, multiplier); err == nil {
+					noteMeasurandQuirk()
 					if phase == "" {
 						hasUnphasedCurrent = true
 						m.HasCurrentImport = true
@@ -806,6 +841,7 @@ func applyMeterValues(mvList []meterValueRaw, m *Metrics, nf *NormalizedFrame, t
 					unit = "V"
 				}
 				if v, err := ConvertVoltageMillivoltsWithMultiplier(valStr, unit, multiplier); err == nil {
+					noteMeasurandQuirk()
 					if phase == "" {
 						hasUnphasedVoltage = true
 						m.HasVoltage = true
@@ -822,6 +858,7 @@ func applyMeterValues(mvList []meterValueRaw, m *Metrics, nf *NormalizedFrame, t
 					unit = "Hz"
 				}
 				if v, err := ConvertFrequencyMillihertzWithMultiplier(valStr, unit, multiplier); err == nil {
+					noteMeasurandQuirk()
 					if phase == "" {
 						hasUnphasedFreq = true
 						m.HasFrequency = true
@@ -838,6 +875,7 @@ func applyMeterValues(mvList []meterValueRaw, m *Metrics, nf *NormalizedFrame, t
 					unit = "%"
 				}
 				if v, err := ConvertSoCBasisPointsWithMultiplier(valStr, unit, multiplier); err == nil {
+					noteMeasurandQuirk()
 					m.HasSoC = true
 					m.SoCBp = v
 					m.SoCPct = FormatScaled(v, 2)
@@ -847,6 +885,7 @@ func applyMeterValues(mvList []meterValueRaw, m *Metrics, nf *NormalizedFrame, t
 					unit = "Celsius"
 				}
 				if v, err := ConvertTempCx100WithMultiplier(valStr, unit, multiplier); err == nil {
+					noteMeasurandQuirk()
 					m.HasTemp = true
 					m.TempCX100 = v
 				}
@@ -857,7 +896,7 @@ func applyMeterValues(mvList []meterValueRaw, m *Metrics, nf *NormalizedFrame, t
 	if !hasUnphasedPower && len(phasedPower) > 0 {
 		var sum int64
 		for _, v := range phasedPower {
-			sum += v
+			sum = saturatingAddInt64(sum, v)
 		}
 		m.HasPowerActive = true
 		m.PowerActiveImportMw = sum
@@ -875,6 +914,16 @@ func applyMeterValues(mvList []meterValueRaw, m *Metrics, nf *NormalizedFrame, t
 		m.HasFrequency = true
 		m.FrequencyMhz = maxMapVal(phasedFreq)
 	}
+}
+
+func saturatingAddInt64(a, b int64) int64 {
+	if b > 0 && a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	if b < 0 && a < math.MinInt64-b {
+		return math.MinInt64
+	}
+	return a + b
 }
 
 func maxMapVal(m map[string]int64) int64 {
@@ -999,21 +1048,38 @@ func RepairTimestamp(raw string) (normalized string, repaired bool, err error) {
 	if s == "" {
 		return "", false, errors.New("empty timestamp")
 	}
-	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
-		utc := t.UTC().Format(time.RFC3339)
-		return utc, utc != s && !strings.HasSuffix(s, "Z"), nil
+	rfcCandidate := s
+	if len(rfcCandidate) > 10 && rfcCandidate[10] == 't' {
+		b := []byte(rfcCandidate)
+		b[10] = 'T'
+		rfcCandidate = string(b)
+	}
+	if strings.HasSuffix(rfcCandidate, "z") {
+		rfcCandidate = rfcCandidate[:len(rfcCandidate)-1] + "Z"
+	}
+	if t, err := time.Parse(time.RFC3339Nano, rfcCandidate); err == nil {
+		return t.UTC().Format(time.RFC3339Nano), false, nil
+	}
+	candidate := s
+	if strings.HasSuffix(candidate, "z") {
+		candidate = candidate[:len(candidate)-1] + "Z"
 	}
 	layouts := []string{
+		"2006-01-02 15:04:05.999999999Z07:00",
+		"2006-01-02 15:04:05Z07:00",
+		"2006-01-02 15:04:05.999999999-0700",
+		"2006-01-02 15:04:05-0700",
+		"2006-01-02 15:04:05.999999999",
 		"2006-01-02 15:04:05",
+		"2006-01-02T15:04:05.999999999",
 		"2006-01-02T15:04:05",
 		"2006/01/02 15:04:05",
-		"2006-01-02 15:04:05-0700",
 		"2006-01-02T15:04:05-0700",
 		"20060102150405",
 	}
 	for _, layout := range layouts {
-		if t, err := time.Parse(layout, s); err == nil {
-			return t.UTC().Format(time.RFC3339), true, nil
+		if t, err := time.Parse(layout, candidate); err == nil {
+			return t.UTC().Format(time.RFC3339Nano), true, nil
 		}
 	}
 	return "", false, fmt.Errorf("unrecognized timestamp %q", raw)
@@ -1123,7 +1189,7 @@ func ConvertFrequencyMillihertz(valStr, unit string) (int64, error) {
 func ConvertFrequencyMillihertzWithMultiplier(valStr, unit string, multiplier int) (int64, error) {
 	var base int
 	switch strings.ToLower(strings.TrimSpace(unit)) {
-	case "", "hz":
+	case "", "hz", "hertz":
 		base = 3
 	case "khz":
 		base = 6
@@ -1172,7 +1238,22 @@ func ConvertTempCx100WithMultiplier(valStr, unit string, multiplier int) (int64,
 		if err != nil {
 			return 0, err
 		}
-		return (fx100 - 3200) * 5 / 9, nil
+		num := new(big.Int).Sub(big.NewInt(fx100), big.NewInt(3200))
+		num.Mul(num, big.NewInt(5))
+		nine := big.NewInt(9)
+		q, r := new(big.Int).QuoRem(num, nine, new(big.Int))
+		absR := new(big.Int).Abs(r)
+		if new(big.Int).Lsh(absR, 1).Cmp(nine) >= 0 {
+			if num.Sign() >= 0 {
+				q.Add(q, big.NewInt(1))
+			} else {
+				q.Sub(q, big.NewInt(1))
+			}
+		}
+		if !q.IsInt64() {
+			return 0, errors.New("temperature conversion overflow")
+		}
+		return q.Int64(), nil
 	default:
 		return 0, fmt.Errorf("unsupported temperature unit %q", unit)
 	}

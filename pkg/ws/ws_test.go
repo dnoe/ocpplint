@@ -267,7 +267,6 @@ func TestWriteFrameSetsWriteDeadline(t *testing.T) {
 	c := &Conn{
 		conn:     dc,
 		isServer: true,
-		maxFrame: DefaultMaxFrameBytes,
 	}
 	if err := c.WritePong([]byte("hi")); err != nil {
 		t.Fatalf("WritePong: %v", err)
@@ -318,7 +317,7 @@ func maskedRawClientFrame(fin bool, op byte, payload []byte, extMode int) []byte
 func readServerCloseCode(t *testing.T, rawConn net.Conn) uint16 {
 	t.Helper()
 	_ = rawConn.SetReadDeadline(time.Now().Add(2 * time.Second))
-	c := &Conn{conn: rawConn, br: bufio.NewReader(rawConn), isServer: false, maxFrame: DefaultMaxFrameBytes}
+	c := &Conn{conn: rawConn, br: bufio.NewReader(rawConn), isServer: false}
 	_, _, err := c.ReadMessage()
 	var ce *CloseError
 	if !errors.As(err, &ce) {
@@ -367,7 +366,7 @@ func TestWSRejectsBinaryFramesAndInvalidUTF8AndBadCloseCode(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		c := &Conn{conn: rawConn, br: br, isServer: false, maxFrame: DefaultMaxFrameBytes}
+		c := &Conn{conn: rawConn, br: br, isServer: false}
 		_, _, rerr := c.ReadMessage()
 		var ce *CloseError
 		if !errors.As(rerr, &ce) || ce.Code != wantClose {
@@ -475,7 +474,7 @@ func TestFrameRateCheckerCoversPingAndTruncatedHeaderNoOOM(t *testing.T) {
 		_, _ = c2.Write(hdr[:])
 		_ = c2.Close()
 	}()
-	sc := &Conn{conn: c1, br: bufio.NewReader(c1), isServer: true, maxFrame: DefaultMaxFrameBytes}
+	sc := &Conn{conn: c1, br: bufio.NewReader(c1), isServer: true}
 	allocs := testing.AllocsPerRun(1, func() {
 		_, _, _, _, err = sc.readFrame()
 	})
@@ -534,8 +533,8 @@ func TestWSConcurrentFragmentedWritesCloseUTF8DeadlineAndFragTimeout(t *testing.
 	c1, c2 := net.Pipe()
 	defer c1.Close()
 	defer c2.Close()
-	sc := &Conn{conn: c1, br: bufio.NewReader(c1), isServer: true, maxFrame: DefaultMaxFrameBytes}
-	cc := &Conn{conn: c2, br: bufio.NewReader(c2), isServer: false, maxFrame: DefaultMaxFrameBytes}
+	sc := &Conn{conn: c1, br: bufio.NewReader(c1), isServer: true}
+	cc := &Conn{conn: c2, br: bufio.NewReader(c2), isServer: false}
 	go func() {
 		_ = sc.CloseWithCode(CloseNormalClosure, longUTF8)
 	}()
@@ -552,7 +551,7 @@ func TestWSConcurrentFragmentedWritesCloseUTF8DeadlineAndFragTimeout(t *testing.
 	p1, p2 := net.Pipe()
 	defer p1.Close()
 	defer p2.Close()
-	readerConn := &Conn{conn: p1, br: bufio.NewReader(p1), isServer: true, maxFrame: DefaultMaxFrameBytes, fragTimeout: 40 * time.Millisecond}
+	readerConn := &Conn{conn: p1, br: bufio.NewReader(p1), isServer: true, fragTimeout: 40 * time.Millisecond}
 	go func() {
 		// FIN=false, OpText, masked=1
 		_, _ = p2.Write(maskedRawClientFrame(false, OpText, []byte("part1"), 0))
@@ -563,4 +562,105 @@ func TestWSConcurrentFragmentedWritesCloseUTF8DeadlineAndFragTimeout(t *testing.
 	if !errors.Is(ferr, ErrProtocolViolation) {
 		t.Fatalf("expected ErrProtocolViolation on fragmented timeout, got %v", ferr)
 	}
+}
+
+func TestNIT983FragmentationDeadlineRestoreIPv6HandshakeTimeoutAndRace(t *testing.T) {
+	// 1. Fragmented message must restore caller readDeadline (zero = no deadline) on FIN=1,
+	// so idle reads lasting longer than fragTimeout do not spuriously time out.
+	p1, p2 := net.Pipe()
+	defer p1.Close()
+	defer p2.Close()
+	sc := &Conn{conn: p1, br: bufio.NewReader(p1), isServer: true, fragTimeout: 40 * time.Millisecond}
+	go func() {
+		_, _ = p2.Write(maskedRawClientFrame(false, OpText, []byte("hel"), 0))
+		_, _ = p2.Write(maskedRawClientFrame(true, OpContinuation, []byte("lo"), 0))
+		time.Sleep(80 * time.Millisecond)
+		_, _ = p2.Write(maskedRawClientFrame(true, OpText, []byte("after-idle"), 0))
+	}()
+	msg1, err := sc.ReadText()
+	if err != nil || string(msg1) != "hello" {
+		t.Fatalf("frag read1 = %q, %v", msg1, err)
+	}
+	msg2, err := sc.ReadText()
+	if err != nil || string(msg2) != "after-idle" {
+		t.Fatalf("post-frag read2 after >fragTimeout = %q, %v", msg2, err)
+	}
+
+	// 2. Tighter caller SetReadDeadline is never extended by fragLimit.
+	q1, q2 := net.Pipe()
+	defer q1.Close()
+	defer q2.Close()
+	scTight := &Conn{conn: q1, br: bufio.NewReader(q1), isServer: true, fragTimeout: 5 * time.Second}
+	_ = scTight.SetReadDeadline(time.Now().Add(40 * time.Millisecond))
+	go func() {
+		_, _ = q2.Write(maskedRawClientFrame(false, OpText, []byte("part"), 0))
+		time.Sleep(150 * time.Millisecond)
+	}()
+	_, _, terr := scTight.ReadMessage()
+	var ne net.Error
+	if !errors.As(terr, &ne) || !ne.Timeout() {
+		t.Fatalf("expected caller read timeout instead of extending to 5s, got %v", terr)
+	}
+
+	// 3. Portless IPv6 literal URL parsing/dial attempts [::1]:80 instead of failing with missing port.
+	_, ipv6Err := Dial(context.Background(), "ws://[::1]/ocpp", DialOptions{DialTimeout: 80 * time.Millisecond})
+	if ipv6Err == nil || strings.Contains(ipv6Err.Error(), "missing port") {
+		t.Fatalf("expected portless IPv6 Dial to add :80 and avoid 'missing port', got %v", ipv6Err)
+	}
+
+	// 4. Handshake timeout enforced even with context.Background() on a tarpit server.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		c, err := ln.Accept()
+		if err == nil {
+			accepted <- c
+		}
+	}()
+	start := time.Now()
+	_, hsErr := Dial(context.Background(), "ws://"+ln.Addr().String()+"/ocpp", DialOptions{DialTimeout: 60 * time.Millisecond})
+	elapsed := time.Since(start)
+	if hsErr == nil {
+		t.Fatal("expected Dial to time out on stalled HTTP 101 handshake")
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("Dial handshake took too long: %v", elapsed)
+	}
+	select {
+	case ac := <-accepted:
+		_ = ac.Close()
+	default:
+	}
+
+	// 5. Concurrent SetMaxFrameSize + writeFrame/readFrame under -race.
+	r1, r2 := net.Pipe()
+	defer r1.Close()
+	defer r2.Close()
+	rc := &Conn{conn: r1, br: bufio.NewReader(r1), isServer: true}
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 50; i++ {
+			rc.SetMaxFrameSize(1024 + i)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		buf := make([]byte, 4096)
+		for {
+			if _, err := r2.Read(buf); err != nil {
+				return
+			}
+		}
+	}()
+	for i := 0; i < 20; i++ {
+		_ = rc.WriteText([]byte("ping"))
+	}
+	_ = r1.Close()
+	wg.Wait()
 }

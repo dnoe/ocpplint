@@ -71,3 +71,43 @@ func TestRedactNotifyReportAPNPasswordAndURLCredentials(t *testing.T) {
 		}
 	}
 }
+
+func TestNIT981DeviceModelEmptyUserURLOCMFAndTruncatedLines(t *testing.T) {
+	in := `[2,"dm1","NotifyReport",{"requestId":1,"seqNo":0,"reportData":[{"component":{"name":"ChargingStation"},"variable":{"name":"SerialNumber"},"variableAttribute":[{"value":"SN-WALLBOX-999"}]},{"component":{"name":"Modem"},"variable":{"name":"ICCID"},"variableAttribute":[{"value":"89014103211118510720"}]},{"component":{"name":"OCPPCommCtrlr"},"variable":{"name":"APNPassword"},"variableAttribute":[{"value":"apn-secret-22"}]},{"component":{"name":"LocalAuthListCtrlr"},"variable":{"name":"WiFiPassword"},"variableAttribute":[{"value":"wifi-secret-33"}]},{"component":{"name":"Modem"},"variable":{"name":"SIMPin"},"variableAttribute":[{"value":"4829"}]}]}]
+[2,"gc1","GetConfiguration",{"configurationKey":[{"key":"MeterSerialNumber","value":"MTR-SERIAL-77"},{"key":"ChargePointSerialNumber","value":"CP-SERIAL-88"},{"key":"ChargeBoxSerialNumber","value":"CB-SERIAL-66"},{"key":"IMSI","value":"310410999888777"},{"key":"Password","value":"pw-cfg-11"}]}]
+[2,"gv1","GetVariables",{"getVariableResult":[{"attributeValue":"8901999888777666555","component":{"name":"Modem"},"variable":{"name":"ICCID"}}]}]
+[2,"url1","SetNetworkProfile",{"ocppCsmsUrl":"wss://:empty-user-secret@csms.example.com/ocpp"}]
+[2,"ocmf1","TransactionEvent",{"eventType":"Ended","customerIdentifier":"CUST-PII-99","evccId":"EVCC-MAC-1234","meterValue":[{"sampledValue":[{"value":"OCMF|{\"FV\":\"1.0\",\"GS\":\"GW-SECRET-1\",\"MS\":\"MTR-SECRET-2\",\"ID\":\"RFID-DRIVER-SECRET\",\"RD\":[{\"TX\":\"E\",\"RV\":12.5,\"RU\":\"kWh\"}]}|{\"SA\":\"ECDSA-secp256r1-SHA256\",\"SD\":\"3044\"}","measurand":"Energy.Active.Import.Register","format":"SignedData"}]}]}]
+[2,"trunc1","Authorize",{"idTag":"RFID-TRUNC-001","iccid":"8901000011112222","key":"AuthorizationKey","value":"trunc-auth-secret"
+[2,"extra1","Heartbeat",{}] [2,"extra2","Authorize",{"idTag":"RFID-EXTRA-002"}]
+`
+	out := string(RedactTrace([]byte(in)))
+	for _, secret := range []string{
+		"SN-WALLBOX-999", "89014103211118510720", "apn-secret-22", "wifi-secret-33", "4829",
+		"MTR-SERIAL-77", "CP-SERIAL-88", "CB-SERIAL-66", "310410999888777", "pw-cfg-11",
+		"8901999888777666555", "empty-user-secret",
+		"CUST-PII-99", "EVCC-MAC-1234", "GW-SECRET-1", "MTR-SECRET-2", "RFID-DRIVER-SECRET",
+		"RFID-TRUNC-001", "8901000011112222", "trunc-auth-secret", "RFID-EXTRA-002",
+	} {
+		if strings.Contains(out, secret) {
+			t.Fatalf("redacted output leaked %q:\n%s", secret, out)
+		}
+	}
+	if !strings.Contains(out, "wss://:[REDACTED]@csms.example.com/ocpp") {
+		t.Fatalf("expected empty-user URL password to be redacted:\n%s", out)
+	}
+	if !strings.Contains(out, "OCMF|") {
+		t.Fatalf("expected OCMF envelope preserved:\n%s", out)
+	}
+
+	// Verify >4 MiB line is NOT dropped (scanner limit was 4 MiB).
+	bigPad := strings.Repeat("A", 5*1024*1024)
+	bigLine := `[2,"big1","DataTransfer",{"vendorId":"V","data":"` + bigPad + `","idTag":"BIG-LINE-SECRET"}]` + "\n"
+	bigOut := string(RedactTrace([]byte(bigLine)))
+	if len(bigOut) < 5*1024*1024 {
+		t.Fatalf(">4 MiB line was truncated/dropped: len=%d", len(bigOut))
+	}
+	if strings.Contains(bigOut, "BIG-LINE-SECRET") {
+		t.Fatalf(">4 MiB line leaked secret")
+	}
+}

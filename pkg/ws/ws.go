@@ -91,8 +91,11 @@ type Conn struct {
 	pooledReader bool
 	isServer     bool
 	subprotocol  string
-	maxFrame     int
+	maxFrame     atomic.Int64
 	fragTimeout  time.Duration
+
+	deadlineMu   sync.Mutex
+	readDeadline time.Time
 
 	dataWriteMu sync.Mutex
 	writeMu     sync.Mutex
@@ -222,8 +225,8 @@ func Upgrade(w http.ResponseWriter, r *http.Request, subprotocols []string) (*Co
 		pooledReader: pooled,
 		isServer:     true,
 		subprotocol:  proto,
-		maxFrame:     DefaultMaxFrameBytes,
 	}
+	c.maxFrame.Store(DefaultMaxFrameBytes)
 	c.brRef.Store(1)
 	return c, nil
 }
@@ -270,12 +273,12 @@ func Dial(ctx context.Context, rawURL string, opts DialOptions) (*Conn, error) {
 		return nil, fmt.Errorf("ws: unsupported scheme %q", u.Scheme)
 	}
 	host := u.Host
-	if !strings.Contains(host, ":") {
+	if u.Port() == "" {
+		defaultPort := "80"
 		if scheme == "wss" {
-			host += ":443"
-		} else {
-			host += ":80"
+			defaultPort = "443"
 		}
+		host = net.JoinHostPort(u.Hostname(), defaultPort)
 	}
 
 	timeout := opts.DialTimeout
@@ -303,8 +306,24 @@ func Dial(ctx context.Context, rawURL string, opts DialOptions) (*Conn, error) {
 		return nil, fmt.Errorf("ws: dial %s: %w", host, err)
 	}
 
-	if deadline, ok := ctx.Deadline(); ok {
-		_ = netConn.SetDeadline(deadline)
+	hsDeadline := time.Now().Add(timeout)
+	if deadline, ok := ctx.Deadline(); ok && deadline.Before(hsDeadline) {
+		hsDeadline = deadline
+	}
+	_ = netConn.SetDeadline(hsDeadline)
+
+	hsDone := make(chan struct{})
+	var hsCloseOnce sync.Once
+	closeHS := func() { hsCloseOnce.Do(func() { close(hsDone) }) }
+	defer closeHS()
+	if ctx.Done() != nil {
+		go func() {
+			select {
+			case <-ctx.Done():
+				_ = netConn.Close()
+			case <-hsDone:
+			}
+		}()
 	}
 
 	var keyRaw [16]byte
@@ -413,6 +432,15 @@ func Dial(ctx context.Context, rawURL string, opts DialOptions) (*Conn, error) {
 		}
 	}
 
+	closeHS()
+	if err := ctx.Err(); err != nil {
+		_ = resp.Body.Close()
+		br.Reset(nil)
+		readerPool.Put(br)
+		_ = netConn.Close()
+		return nil, err
+	}
+
 	// Clear dial deadline so subsequent reads/writes use connection deadlines explicitly.
 	_ = netConn.SetDeadline(time.Time{})
 
@@ -426,8 +454,8 @@ func Dial(ctx context.Context, rawURL string, opts DialOptions) (*Conn, error) {
 		pooledReader: true,
 		isServer:     false,
 		subprotocol:  subproto,
-		maxFrame:     maxFrame,
 	}
+	c.maxFrame.Store(int64(maxFrame))
 	c.brRef.Store(1)
 	return c, nil
 }
@@ -456,15 +484,26 @@ func (c *Conn) LocalAddr() net.Addr {
 	return c.conn.LocalAddr()
 }
 
+func (c *Conn) getMaxFrame() int {
+	n := int(c.maxFrame.Load())
+	if n <= 0 {
+		return DefaultMaxFrameBytes
+	}
+	return n
+}
+
 // SetMaxFrameSize overrides the maximum accepted frame and reassembled message size.
 func (c *Conn) SetMaxFrameSize(n int) {
 	if n > 0 {
-		c.maxFrame = n
+		c.maxFrame.Store(int64(n))
 	}
 }
 
 // SetReadDeadline sets the read deadline on the underlying connection.
 func (c *Conn) SetReadDeadline(t time.Time) error {
+	c.deadlineMu.Lock()
+	c.readDeadline = t
+	c.deadlineMu.Unlock()
 	return c.conn.SetReadDeadline(t)
 }
 
@@ -475,6 +514,9 @@ func (c *Conn) SetWriteDeadline(t time.Time) error {
 
 // SetDeadline sets both read and write deadlines on the underlying connection.
 func (c *Conn) SetDeadline(t time.Time) error {
+	c.deadlineMu.Lock()
+	c.readDeadline = t
+	c.deadlineMu.Unlock()
 	return c.conn.SetDeadline(t)
 }
 
@@ -525,6 +567,15 @@ func (c *Conn) ReadMessage() (byte, []byte, error) {
 	var msgOp byte
 	var assembled []byte
 	inFrag := false
+	fragDeadlineApplied := false
+	defer func() {
+		if fragDeadlineApplied {
+			c.deadlineMu.Lock()
+			rd := c.readDeadline
+			c.deadlineMu.Unlock()
+			_ = c.conn.SetReadDeadline(rd)
+		}
+	}()
 	var fragStart time.Time
 	fragLimit := c.fragTimeout
 	if fragLimit <= 0 {
@@ -538,7 +589,15 @@ func (c *Conn) ReadMessage() (byte, []byte, error) {
 				_ = c.CloseWithCode(CloseProtocolError, "fragmented message timeout")
 				return 0, nil, ErrProtocolViolation
 			}
-			_ = c.conn.SetReadDeadline(fragStart.Add(fragLimit))
+			dl := fragStart.Add(fragLimit)
+			c.deadlineMu.Lock()
+			callerRD := c.readDeadline
+			c.deadlineMu.Unlock()
+			if !callerRD.IsZero() && callerRD.Before(dl) {
+				dl = callerRD
+			}
+			_ = c.conn.SetReadDeadline(dl)
+			fragDeadlineApplied = true
 		}
 		fin, rsv, op, payload, err := c.readFrame()
 		if err != nil {
@@ -628,7 +687,7 @@ func (c *Conn) ReadMessage() (byte, []byte, error) {
 			inFrag = true
 			fragStart = time.Now()
 			assembled = append(assembled[:0], payload...)
-			if len(assembled) > c.maxFrame {
+			if len(assembled) > c.getMaxFrame() {
 				_ = c.CloseWithCode(CloseMessageTooBig, "message too big")
 				return 0, nil, ErrFrameTooLarge
 			}
@@ -637,7 +696,7 @@ func (c *Conn) ReadMessage() (byte, []byte, error) {
 				_ = c.CloseWithCode(CloseProtocolError, "unexpected continuation frame")
 				return 0, nil, ErrProtocolViolation
 			}
-			if len(assembled)+len(payload) > c.maxFrame {
+			if len(assembled)+len(payload) > c.getMaxFrame() {
 				_ = c.CloseWithCode(CloseMessageTooBig, "message too big")
 				return 0, nil, ErrFrameTooLarge
 			}
@@ -763,10 +822,7 @@ func (c *Conn) readFrame() (fin bool, rsv byte, op byte, payload []byte, err err
 		}
 	}
 
-	maxLen := uint64(c.maxFrame)
-	if maxLen == 0 {
-		maxLen = DefaultMaxFrameBytes
-	}
+	maxLen := uint64(c.getMaxFrame())
 	if length > maxLen {
 		_ = c.CloseWithCode(CloseMessageTooBig, "frame exceeds 256 KiB")
 		return false, 0, 0, nil, ErrFrameTooLarge
@@ -918,7 +974,7 @@ func (c *Conn) writeFrame(fin bool, op byte, payload []byte) error {
 	if c == nil || c.closed.Load() {
 		return ErrClosed
 	}
-	if len(payload) > c.maxFrame && c.maxFrame > 0 {
+	if maxF := c.getMaxFrame(); len(payload) > maxF {
 		return ErrFrameTooLarge
 	}
 
