@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // Version identifies an OCPP-J protocol dialect.
@@ -182,19 +183,26 @@ func ParseMessageForGateway(raw []byte) (*Message, string, int, error) {
 			Err:    fmt.Errorf("%w: uniqueId: %v", ErrInvalidFrame, uniqueErr),
 		}
 	}
-	if uniqueID == "" {
+	if strings.TrimSpace(uniqueID) == "" {
 		return nil, "", int(typeID), &ParseError{
 			TypeID: int(typeID),
 			Code:   "FormationViolation",
 			Err:    fmt.Errorf("%w: empty uniqueId", ErrInvalidFrame),
 		}
 	}
-	if len(uniqueID) > 36 {
+	if utf8.RuneCountInString(uniqueID) > 36 {
 		return nil, uniqueID, int(typeID), &ParseError{
 			UniqueID: uniqueID,
 			TypeID:   int(typeID),
 			Code:     "FormationViolation",
-			Err:      fmt.Errorf("%w: uniqueId length %d exceeds 36", ErrInvalidFrame, len(uniqueID)),
+			Err:      fmt.Errorf("%w: uniqueId length %d exceeds 36", ErrInvalidFrame, utf8.RuneCountInString(uniqueID)),
+		}
+	}
+	if typeID < math.MinInt32 || typeID > math.MaxInt32 {
+		return nil, uniqueID, 0, &ParseError{
+			UniqueID: uniqueID,
+			Code:     "ProtocolError",
+			Err:      fmt.Errorf("%w: unsupported messageTypeId %d", ErrInvalidFrame, typeID),
 		}
 	}
 
@@ -587,8 +595,13 @@ func NormalizeCall(hint Version, msg *Message) (*NormalizedFrame, error) {
 		}
 	case "MeterValues":
 		nf.EventType = "meter.updated"
-		nf.ConnectorID = int(extractInt(payload, "connectorId", addQuirk))
-		nf.EVSEID = nf.ConnectorID
+		if _, hasEVSE := payload["evseId"]; hasEVSE {
+			nf.EVSEID = int(extractInt(payload, "evseId", addQuirk))
+			nf.ConnectorID = int(extractInt(payload, "connectorId", addQuirk))
+		} else {
+			nf.ConnectorID = int(extractInt(payload, "connectorId", addQuirk))
+			nf.EVSEID = nf.ConnectorID
+		}
 		nf.TransactionID = extractIDString(payload["transactionId"], addQuirk)
 		if rawMV, ok := payload["meterValue"]; ok {
 			var mvList []meterValueRaw
@@ -1025,6 +1038,14 @@ func firstRaw(m map[string]json.RawMessage, keys ...string) json.RawMessage {
 	return nil
 }
 
+func parseStrictInt64String(s string) (int64, error) {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return 0, errors.New("empty integer")
+	}
+	return strconv.ParseInt(trimmed, 10, 64)
+}
+
 func parseIntLenient(raw json.RawMessage) (val int64, coerced bool, err error) {
 	t := bytes.TrimSpace(raw)
 	if len(t) == 0 {
@@ -1035,13 +1056,13 @@ func parseIntLenient(raw json.RawMessage) (val int64, coerced bool, err error) {
 		if err := json.Unmarshal(t, &s); err != nil {
 			return 0, false, err
 		}
-		n, err := ParseDecimalScaled(s, 0)
+		n, err := parseStrictInt64String(s)
 		if err != nil {
 			return 0, false, err
 		}
 		return n, true, nil
 	}
-	n, err := ParseDecimalScaled(string(t), 0)
+	n, err := parseStrictInt64String(string(t))
 	return n, false, err
 }
 
@@ -1077,6 +1098,7 @@ func RepairTimestamp(raw string) (normalized string, repaired bool, err error) {
 		"2006-01-02T15:04:05.999999999",
 		"2006-01-02T15:04:05",
 		"2006/01/02 15:04:05",
+		"2006-01-02T15:04:05.999999999-0700",
 		"2006-01-02T15:04:05-0700",
 		"20060102150405",
 	}
@@ -1103,41 +1125,57 @@ func ConvertEnergyWh(valStr, unit string) (int64, error) {
 	return ConvertEnergyWhWithMultiplier(valStr, unit, 0)
 }
 
-// ConvertEnergyWhWithMultiplier converts an exact decimal string in Wh, kWh, or MWh
+// ConvertEnergyWhWithMultiplier converts an exact decimal string in mWh, Wh, kWh, or MWh
 // scaled by 10^multiplier (clamped to [-9, 9]) to int64 Wh.
 func ConvertEnergyWhWithMultiplier(valStr, unit string, multiplier int) (int64, error) {
+	trimmed := strings.TrimSpace(unit)
 	var base int
-	switch strings.ToLower(strings.TrimSpace(unit)) {
-	case "", "wh":
-		base = 0
-	case "kwh":
-		base = 3
-	case "mwh":
+	switch trimmed {
+	case "mWh":
+		base = -3
+	case "MWh":
 		base = 6
 	default:
-		return 0, fmt.Errorf("unsupported energy unit %q", unit)
+		switch strings.ToLower(trimmed) {
+		case "", "wh":
+			base = 0
+		case "kwh":
+			base = 3
+		case "mwh":
+			base = 6
+		default:
+			return 0, fmt.Errorf("unsupported energy unit %q", unit)
+		}
 	}
 	return parseDecimalWithScale(valStr, base+clampMultiplier(multiplier))
 }
 
-// ConvertPowerMilliwatts converts W, kW, or mW to int64 milliwatts.
+// ConvertPowerMilliwatts converts W, kW, MW, or mW to int64 milliwatts.
 func ConvertPowerMilliwatts(valStr, unit string) (int64, error) {
 	return ConvertPowerMilliwattsWithMultiplier(valStr, unit, 0)
 }
 
-// ConvertPowerMilliwattsWithMultiplier converts W, kW, or mW scaled by 10^multiplier
+// ConvertPowerMilliwattsWithMultiplier converts W, kW, MW, or mW scaled by 10^multiplier
 // (clamped to [-9, 9]) to int64 milliwatts.
 func ConvertPowerMilliwattsWithMultiplier(valStr, unit string, multiplier int) (int64, error) {
+	trimmed := strings.TrimSpace(unit)
 	var base int
-	switch strings.ToLower(strings.TrimSpace(unit)) {
-	case "", "w":
-		base = 3
-	case "kw":
-		base = 6
-	case "mw":
+	switch trimmed {
+	case "MW":
+		base = 9
+	case "mW":
 		base = 0
 	default:
-		return 0, fmt.Errorf("unsupported power unit %q", unit)
+		switch strings.ToLower(trimmed) {
+		case "", "w":
+			base = 3
+		case "kw":
+			base = 6
+		case "mw":
+			base = 0
+		default:
+			return 0, fmt.Errorf("unsupported power unit %q", unit)
+		}
 	}
 	return parseDecimalWithScale(valStr, base+clampMultiplier(multiplier))
 }
@@ -1235,6 +1273,9 @@ func ConvertTempCx100WithMultiplier(valStr, unit string, multiplier int) (int64,
 		if err != nil {
 			return 0, err
 		}
+		if kx100 < math.MinInt64+27315 {
+			return 0, errors.New("temperature conversion underflow")
+		}
 		return kx100 - 27315, nil
 	case "f", "fahrenheit", "°f":
 		fx100, err := parseDecimalWithScale(valStr, scale)
@@ -1308,6 +1349,19 @@ func splitAndValidateDecimal(s string) (neg bool, wholeStr, fracStr string, err 
 	if s == "" {
 		return false, "", "", errors.New("empty decimal digits")
 	}
+	exp := 0
+	if ei := strings.IndexAny(s, "eE"); ei >= 0 {
+		expPart := s[ei+1:]
+		s = s[:ei]
+		if expPart == "" {
+			return false, "", "", errors.New("empty exponent")
+		}
+		ev, eerr := strconv.Atoi(expPart)
+		if eerr != nil || ev < -32 || ev > 32 {
+			return false, "", "", errors.New("exponent out of bounds")
+		}
+		exp = ev
+	}
 	var hasDot bool
 	wholeStr, fracStr, hasDot = strings.Cut(s, ".")
 	if hasDot && strings.ContainsRune(fracStr, '.') {
@@ -1324,6 +1378,25 @@ func splitAndValidateDecimal(s string) (neg bool, wholeStr, fracStr string, err 
 	for i := 0; i < len(fracStr); i++ {
 		if fracStr[i] < '0' || fracStr[i] > '9' {
 			return false, "", "", fmt.Errorf("invalid fractional digit %q", fracStr[i])
+		}
+	}
+	if exp > 0 {
+		if exp <= len(fracStr) {
+			wholeStr += fracStr[:exp]
+			fracStr = fracStr[exp:]
+		} else {
+			wholeStr += fracStr + strings.Repeat("0", exp-len(fracStr))
+			fracStr = ""
+		}
+	} else if exp < 0 {
+		shift := -exp
+		if shift <= len(wholeStr) {
+			split := len(wholeStr) - shift
+			fracStr = wholeStr[split:] + fracStr
+			wholeStr = wholeStr[:split]
+		} else {
+			fracStr = strings.Repeat("0", shift-len(wholeStr)) + wholeStr + fracStr
+			wholeStr = "0"
 		}
 	}
 	return neg, wholeStr, fracStr, nil
