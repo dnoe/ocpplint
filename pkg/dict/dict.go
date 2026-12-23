@@ -169,25 +169,33 @@ var measurands = []Entry{
 	{Category: "measurand", Code: "Power.Reactive.Import", Name: "Reactive Import Power", Version: "1.6 / 2.0.1", Unit: "var", Description: "Instantaneous reactive power imported."},
 	{Category: "measurand", Code: "RPM", Name: "Cooling Fan Speed", Version: "1.6", Unit: "RPM", Description: "Fan speed in revolutions per minute."},
 	{Category: "measurand", Code: "SoC", Name: "State of Charge", Version: "1.6 / 2.0.1", Unit: "%", Description: "EV battery state of charge in percent (normalized to soc_bp basis points and soc_pct)."},
-	{Category: "measurand", Code: "Temperature", Name: "Internal / Connector Temperature", Version: "1.6 / 2.0.1", Unit: "Celsius", Description: "Temperature reading inside charger or DC plug (normalized to temp_c_x100)."},
+	{Category: "measurand", Code: "Temperature", Name: "Internal / Connector Temperature", Version: "1.6", Unit: "Celsius", Description: "Temperature reading inside charger or DC plug (normalized to temp_c_x100)."},
 	{Category: "measurand", Code: "Voltage", Name: "Line / Bus Voltage", Version: "1.6 / 2.0.1", Unit: "V", Description: "Instantaneous AC RMS or DC bus voltage (normalized to voltage_mv)."},
 }
 
 var stopReasons = []Entry{
 	{Category: "stop_reason", Code: "EmergencyStop", Name: "Emergency Stop", Version: "1.6 / 2.0.1", Description: "Emergency stop button pressed."},
 	{Category: "stop_reason", Code: "EVDisconnected", Name: "EV Disconnected", Version: "1.6 / 2.0.1", Description: "Vehicle unplugged or Control Pilot state transitioned away from charging."},
-	{Category: "stop_reason", Code: "HardReset", Name: "Hard Reset", Version: "1.6 / 2.0.1", Description: "Session ended due to hard reset command."},
+	{Category: "stop_reason", Code: "HardReset", Name: "Hard Reset", Version: "1.6", Description: "Session ended due to hard reset command."},
 	{Category: "stop_reason", Code: "Local", Name: "Local Stop", Version: "1.6 / 2.0.1", Description: "Driver tapped RFID card or pressed stop locally."},
 	{Category: "stop_reason", Code: "Other", Name: "Other Reason", Version: "1.6 / 2.0.1", Description: "Any other reason not listed."},
 	{Category: "stop_reason", Code: "PowerLoss", Name: "Power Loss", Version: "1.6 / 2.0.1", Description: "Complete loss of input power during session."},
 	{Category: "stop_reason", Code: "Reboot", Name: "Reboot", Version: "1.6 / 2.0.1", Description: "Charger rebooted (firmware update or watchdog)."},
 	{Category: "stop_reason", Code: "Remote", Name: "Remote Stop", Version: "1.6 / 2.0.1", Description: "CSMS sent RemoteStopTransaction / RequestStopTransaction."},
-	{Category: "stop_reason", Code: "SoftReset", Name: "Soft Reset", Version: "1.6 / 2.0.1", Description: "Session ended due to soft reset command."},
-	{Category: "stop_reason", Code: "UnlockCommand", Name: "Unlock Command", Version: "1.6 / 2.0.1", Description: "CSMS sent UnlockConnector."},
+	{Category: "stop_reason", Code: "SoftReset", Name: "Soft Reset", Version: "1.6", Description: "Session ended due to soft reset command."},
+	{Category: "stop_reason", Code: "UnlockCommand", Name: "Unlock Command", Version: "1.6", Description: "CSMS sent UnlockConnector."},
 	{Category: "stop_reason", Code: "DeAuthorized", Name: "De-Authorized", Version: "1.6 / 2.0.1", Description: "Authorization revoked or parentIdTag mismatch."},
 	{Category: "stop_reason", Code: "EnergyLimitReached", Name: "Energy Limit Reached", Version: "2.0.1", Description: "Pre-authorized energy limit reached."},
+	{Category: "stop_reason", Code: "GroundFault", Name: "Ground Fault", Version: "2.0.1", Description: "Ground fault detected during session."},
+	{Category: "stop_reason", Code: "ImmediateReset", Name: "Immediate Reset", Version: "2.0.1", Description: "Session stopped due to an immediate reset request."},
+	{Category: "stop_reason", Code: "LocalOutOfCredit", Name: "Local Out Of Credit", Version: "2.0.1", Description: "Driver ran out of credit locally."},
+	{Category: "stop_reason", Code: "MasterPass", Name: "Master Pass", Version: "2.0.1", Description: "Stopped using a master pass token."},
+	{Category: "stop_reason", Code: "OvercurrentFault", Name: "Overcurrent Fault", Version: "2.0.1", Description: "Session stopped due to an overcurrent protection trip."},
+	{Category: "stop_reason", Code: "PowerQuality", Name: "Power Quality", Version: "2.0.1", Description: "Grid power quality issue caused session termination."},
 	{Category: "stop_reason", Code: "SOCLimitReached", Name: "SoC Limit Reached", Version: "2.0.1", Description: "Target battery state of charge reached."},
 	{Category: "stop_reason", Code: "StoppedByEV", Name: "Stopped By EV", Version: "2.0.1", Description: "Vehicle BMS terminated charging cleanly."},
+	{Category: "stop_reason", Code: "TimeLimitReached", Name: "Time Limit Reached", Version: "2.0.1", Description: "Configured session time limit was reached."},
+	{Category: "stop_reason", Code: "Timeout", Name: "Timeout", Version: "2.0.1", Description: "Session timed out waiting for vehicle or authorization."},
 }
 
 var vendorFaults = []Entry{

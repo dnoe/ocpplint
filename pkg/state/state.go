@@ -61,14 +61,17 @@ type inFlightCall struct {
 type energyTrack struct {
 	wh        int64
 	timestamp string
+	ts        time.Time
+	hasTS     bool
 }
 
 // Linter validates sequential OCPP-J frames across a session trace.
 type Linter struct {
 	ProtoHint   rpc.Version
-	inFlight    map[Direction]*inFlightCall
+	inFlight    map[Direction][]*inFlightCall
 	connStates  map[string]string
 	lastEnergy  map[string]energyTrack
+	energyHist  map[string][]energyTrack
 	txConn      map[string]string
 	frames      int
 	detectedVer rpc.Version
@@ -80,9 +83,10 @@ type Linter struct {
 func NewLinter(hint rpc.Version) *Linter {
 	return &Linter{
 		ProtoHint:   hint,
-		inFlight:    make(map[Direction]*inFlightCall),
+		inFlight:    make(map[Direction][]*inFlightCall),
 		connStates:  make(map[string]string),
 		lastEnergy:  make(map[string]energyTrack),
+		energyHist:  make(map[string][]energyTrack),
 		txConn:      make(map[string]string),
 		detectedVer: hint,
 	}
@@ -139,18 +143,20 @@ func (l *Linter) FeedLine(lineNo int, line []byte) {
 	case rpc.MessageTypeCall:
 		dir := dirHint
 		if dir == "" {
-			if msg.Action == "DataTransfer" && l.inFlight[DirCPToCSMS] != nil && l.inFlight[DirCSMSToCP] == nil {
+			if msg.Action == "DataTransfer" && len(l.inFlight[DirCPToCSMS]) > 0 && len(l.inFlight[DirCSMSToCP]) == 0 {
 				dir = DirCSMSToCP
 			} else {
 				dir = inferCallDirection(msg.Action)
 			}
 		}
-		if prev := l.inFlight[dir]; prev != nil {
+		if queue := l.inFlight[dir]; len(queue) > 0 {
+			prev := queue[len(queue)-1]
 			l.addDiag(lineNo, "error", "ERR_CONCURRENT_CALL",
 				fmt.Sprintf("direction %s sent %s (id=%s) while %s (id=%s from line %d) is still in-flight",
 					dir, msg.Action, msg.UniqueID, prev.action, prev.uniqueID, prev.line))
 		}
-		l.inFlight[dir] = &inFlightCall{uniqueID: msg.UniqueID, action: msg.Action, line: lineNo}
+		call := &inFlightCall{uniqueID: msg.UniqueID, action: msg.Action, line: lineNo}
+		l.inFlight[dir] = append(l.inFlight[dir], call)
 
 		nf, err := rpc.NormalizeCall(l.effectiveVersion(rpc.VersionUnknown), msg)
 		if err != nil {
@@ -158,11 +164,22 @@ func (l *Linter) FeedLine(lineNo int, line []byte) {
 			return
 		}
 		if nf.EVSEID > 0 || nf.ConnectorID > 0 {
-			l.inFlight[dir].connKey = fmt.Sprintf("evse:%d:conn:%d", nf.EVSEID, nf.ConnectorID)
+			call.connKey = fmt.Sprintf("evse:%d:conn:%d", nf.EVSEID, nf.ConnectorID)
 		}
 		if nf.TransactionID != "" && (nf.EVSEID > 0 || nf.ConnectorID > 0) {
-			if _, exists := l.txConn[nf.TransactionID]; !exists || nf.ConnectorID > 0 {
-				l.txConn[nf.TransactionID] = fmt.Sprintf("evse:%d:conn:%d", nf.EVSEID, nf.ConnectorID)
+			newKey := fmt.Sprintf("evse:%d:conn:%d", nf.EVSEID, nf.ConnectorID)
+			if prevKey, exists := l.txConn[nf.TransactionID]; !exists || nf.ConnectorID > 0 {
+				if exists && prevKey != newKey && strings.HasSuffix(prevKey, ":conn:0") && nf.ConnectorID > 0 {
+					if _, hasNew := l.lastEnergy[newKey]; !hasNew {
+						if et, hasOld := l.lastEnergy[prevKey]; hasOld {
+							l.lastEnergy[newKey] = et
+						}
+					}
+					if hist, hasOld := l.energyHist[prevKey]; hasOld {
+						l.energyHist[newKey] = append(l.energyHist[newKey], hist...)
+					}
+				}
+				l.txConn[nf.TransactionID] = newKey
 			}
 		}
 		if l.detectedVer == rpc.VersionUnknown {
@@ -178,9 +195,16 @@ func (l *Linter) FeedLine(lineNo int, line []byte) {
 			l.checkBootNotification(lineNo, nf.OCPPVersion, msg.Payload)
 		}
 		if msg.Action == "StatusNotification" {
+			l.checkStatusNotificationFields(lineNo, nf.OCPPVersion, msg.Payload)
 			l.checkStatusTransition(lineNo, nf)
 		}
+		if msg.Action == "TransactionEvent" {
+			l.checkTransactionEventFields(lineNo, msg.Payload)
+		}
 		if msg.Action == "StartTransaction" || msg.Action == "MeterValues" || msg.Action == "StopTransaction" || msg.Action == "TransactionEvent" {
+			if msg.Action == "StopTransaction" {
+				l.checkStopTransactionData(lineNo, nf, msg.Payload)
+			}
 			l.checkMeterMonotonicity(lineNo, nf)
 		}
 		if msg.Action == "SetChargingProfile" {
@@ -191,44 +215,66 @@ func (l *Linter) FeedLine(lineNo int, line []byte) {
 		if msg.TypeID == rpc.MessageTypeCallError {
 			l.checkCallErrorCode(lineNo, msg.ErrorCode)
 		}
-		matchedDir := l.findInFlightDir(dirHint, msg.UniqueID)
+		matchedDir, matchedIdx := l.findInFlight(dirHint, msg.UniqueID)
 		if matchedDir == "" {
+			if dirHint != "" {
+				if sameIdx := l.findInDir(dirHint, msg.UniqueID); sameIdx >= 0 {
+					l.addDiag(lineNo, "error", "ERR_INVALID_DIRECTION",
+						fmt.Sprintf("direction %s answered its own CALL uniqueId %q", dirHint, msg.UniqueID))
+					return
+				}
+			}
 			l.addDiag(lineNo, "warn", "WARN_UNMATCHED_RESPONSE",
 				fmt.Sprintf("received type %d response for unknown uniqueId %q", msg.TypeID, msg.UniqueID))
 			return
 		}
-		if msg.TypeID == rpc.MessageTypeCallResult && l.inFlight[matchedDir].action == "StartTransaction" && l.inFlight[matchedDir].connKey != "" {
+		matched := l.inFlight[matchedDir][matchedIdx]
+		if msg.TypeID == rpc.MessageTypeCallResult && matched.action == "StartTransaction" && matched.connKey != "" {
 			var res struct {
 				TransactionID json.RawMessage `json:"transactionId"`
 			}
 			if json.Unmarshal(msg.Payload, &res) == nil && len(res.TransactionID) > 0 {
 				txID := strings.Trim(string(res.TransactionID), `"`)
 				if txID != "" && txID != "null" {
-					l.txConn[txID] = l.inFlight[matchedDir].connKey
+					l.txConn[txID] = matched.connKey
 				}
 			}
 		}
-		delete(l.inFlight, matchedDir)
+		q := l.inFlight[matchedDir]
+		l.inFlight[matchedDir] = append(q[:matchedIdx], q[matchedIdx+1:]...)
+		if len(l.inFlight[matchedDir]) == 0 {
+			delete(l.inFlight, matchedDir)
+		}
 	}
 }
 
-func (l *Linter) findInFlightDir(dirHint Direction, uniqueID string) Direction {
+func (l *Linter) findInDir(dir Direction, uniqueID string) int {
+	for i, c := range l.inFlight[dir] {
+		if c != nil && c.uniqueID == uniqueID {
+			return i
+		}
+	}
+	return -1
+}
+
+func (l *Linter) findInFlight(dirHint Direction, uniqueID string) (Direction, int) {
 	if dirHint != "" {
-		// Response travels opposite to the original CALL direction.
+		// Response travels opposite to the original CALL direction; never fall through to same direction.
 		orig := DirCPToCSMS
 		if dirHint == DirCPToCSMS {
 			orig = DirCSMSToCP
 		}
-		if c := l.inFlight[orig]; c != nil && c.uniqueID == uniqueID {
-			return orig
+		if idx := l.findInDir(orig, uniqueID); idx >= 0 {
+			return orig, idx
 		}
+		return "", -1
 	}
 	for _, d := range []Direction{DirCPToCSMS, DirCSMSToCP} {
-		if c := l.inFlight[d]; c != nil && c.uniqueID == uniqueID {
-			return d
+		if idx := l.findInDir(d, uniqueID); idx >= 0 {
+			return d, idx
 		}
 	}
-	return ""
+	return "", -1
 }
 
 func (l *Linter) effectiveVersion(frameVer rpc.Version) rpc.Version {
@@ -297,6 +343,97 @@ func (l *Linter) checkBootNotification(lineNo int, frameVer rpc.Version, rawPayl
 	if strings.TrimSpace(b.ChargePointVendor) == "" || strings.TrimSpace(b.ChargePointModel) == "" {
 		l.addDiag(lineNo, "error", "ERR_MISSING_REQUIRED_FIELD",
 			"OCPP 1.6 BootNotification requires chargePointVendor and chargePointModel")
+	}
+}
+
+func (l *Linter) checkStatusNotificationFields(lineNo int, frameVer rpc.Version, rawPayload json.RawMessage) {
+	ver := l.effectiveVersion(frameVer)
+	if ver == rpc.Version201 {
+		var s struct {
+			Timestamp   string `json:"timestamp"`
+			EvseID      *int   `json:"evseId"`
+			ConnectorID *int   `json:"connectorId"`
+		}
+		if json.Unmarshal(rawPayload, &s) != nil {
+			l.addDiag(lineNo, "error", "ERR_MISSING_REQUIRED_FIELD", "invalid OCPP 2.0.1 StatusNotification payload")
+			return
+		}
+		if strings.TrimSpace(s.Timestamp) == "" || s.EvseID == nil || *s.EvseID <= 0 || s.ConnectorID == nil || *s.ConnectorID <= 0 {
+			l.addDiag(lineNo, "error", "ERR_MISSING_REQUIRED_FIELD",
+				"OCPP 2.0.1 StatusNotification requires timestamp, evseId > 0, and connectorId > 0")
+		}
+		return
+	}
+	var s struct {
+		ConnectorID *int   `json:"connectorId"`
+		ErrorCode   string `json:"errorCode"`
+	}
+	if json.Unmarshal(rawPayload, &s) != nil {
+		l.addDiag(lineNo, "error", "ERR_MISSING_REQUIRED_FIELD", "invalid OCPP 1.6 StatusNotification payload")
+		return
+	}
+	if s.ConnectorID == nil || *s.ConnectorID < 0 {
+		l.addDiag(lineNo, "error", "ERR_MISSING_REQUIRED_FIELD",
+			"OCPP 1.6 StatusNotification requires connectorId >= 0")
+	}
+	if !isValid16ErrorCode(s.ErrorCode) {
+		l.addDiag(lineNo, "error", "ERR_INVALID_ERROR_CODE",
+			fmt.Sprintf("OCPP 1.6 StatusNotification errorCode %q is invalid", s.ErrorCode))
+	}
+}
+
+func isValid16ErrorCode(code string) bool {
+	switch code {
+	case "ConnectorLockFailure", "EVCommunicationError", "GroundFailure", "HighTemperature",
+		"InternalError", "LocalListConflict", "NoError", "OtherError",
+		"OverCurrentFailure", "PowerMeterFailure", "PowerSwitchFailure", "ReaderFailure",
+		"ResetFailure", "UnderVoltage", "OverVoltage", "WeakSignal":
+		return true
+	default:
+		return false
+	}
+}
+
+func (l *Linter) checkTransactionEventFields(lineNo int, rawPayload json.RawMessage) {
+	var t struct {
+		EventType       string `json:"eventType"`
+		TriggerReason   string `json:"triggerReason"`
+		SeqNo           *int64 `json:"seqNo"`
+		TransactionInfo *struct {
+			TransactionID string `json:"transactionId"`
+			ChargingState string `json:"chargingState"`
+		} `json:"transactionInfo"`
+	}
+	if json.Unmarshal(rawPayload, &t) != nil {
+		l.addDiag(lineNo, "error", "ERR_MISSING_REQUIRED_FIELD", "invalid OCPP 2.0.1 TransactionEvent payload")
+		return
+	}
+	switch t.EventType {
+	case "Started", "Updated", "Ended":
+	default:
+		l.addDiag(lineNo, "error", "ERR_MISSING_REQUIRED_FIELD",
+			fmt.Sprintf("OCPP 2.0.1 TransactionEvent eventType %q is invalid", t.EventType))
+	}
+	if strings.TrimSpace(t.TriggerReason) == "" {
+		l.addDiag(lineNo, "error", "ERR_MISSING_REQUIRED_FIELD",
+			"OCPP 2.0.1 TransactionEvent requires triggerReason")
+	}
+	if t.SeqNo == nil || *t.SeqNo < 0 {
+		l.addDiag(lineNo, "error", "ERR_MISSING_REQUIRED_FIELD",
+			"OCPP 2.0.1 TransactionEvent requires seqNo >= 0")
+	}
+	if t.TransactionInfo == nil || strings.TrimSpace(t.TransactionInfo.TransactionID) == "" {
+		l.addDiag(lineNo, "error", "ERR_MISSING_REQUIRED_FIELD",
+			"OCPP 2.0.1 TransactionEvent requires transactionInfo.transactionId")
+		return
+	}
+	if cs := t.TransactionInfo.ChargingState; cs != "" {
+		switch cs {
+		case "Charging", "EVConnected", "SuspendedEV", "SuspendedEVSE", "Idle":
+		default:
+			l.addDiag(lineNo, "error", "ERR_INVALID_STATUS",
+				fmt.Sprintf("OCPP 2.0.1 TransactionEvent chargingState %q is invalid", cs))
+		}
 	}
 }
 
@@ -375,14 +512,14 @@ func isLegalTransition(ver rpc.Version, from, to string) bool {
 		}
 	} else {
 		legal = map[string][]string{
-			"Available":     {"Preparing", "Charging", "Reserved", "Unavailable", "Faulted"},
+			"Available":     {"Preparing", "Charging", "SuspendedEV", "SuspendedEVSE", "Reserved", "Unavailable", "Faulted"},
 			"Preparing":     {"Available", "Charging", "SuspendedEV", "SuspendedEVSE", "Finishing", "Unavailable", "Faulted"},
 			"Charging":      {"Available", "SuspendedEV", "SuspendedEVSE", "Finishing", "Unavailable", "Faulted"},
 			"SuspendedEV":   {"Available", "Charging", "SuspendedEVSE", "Finishing", "Unavailable", "Faulted"},
 			"SuspendedEVSE": {"Available", "Charging", "SuspendedEV", "Finishing", "Unavailable", "Faulted"},
 			"Finishing":     {"Available", "Preparing", "Unavailable", "Faulted"},
-			"Reserved":      {"Available", "Preparing", "Unavailable", "Faulted"},
-			"Unavailable":   {"Available", "Preparing", "Faulted"},
+			"Reserved":      {"Available", "Preparing", "Charging", "SuspendedEV", "SuspendedEVSE", "Unavailable", "Faulted"},
+			"Unavailable":   {"Available", "Preparing", "Charging", "SuspendedEV", "SuspendedEVSE", "Reserved", "Faulted"},
 			"Faulted":       {"Available", "Unavailable", "Preparing"},
 		}
 	}
@@ -398,6 +535,51 @@ func isLegalTransition(ver rpc.Version, from, to string) bool {
 	return false
 }
 
+func (l *Linter) checkStopTransactionData(lineNo int, nf *rpc.NormalizedFrame, rawPayload json.RawMessage) {
+	var p struct {
+		MeterStop       *int64 `json:"meterStop"`
+		TransactionData []struct {
+			Timestamp    string `json:"timestamp"`
+			SampledValue []struct {
+				Value     json.RawMessage `json:"value"`
+				Measurand string          `json:"measurand"`
+				Unit      string          `json:"unit"`
+			} `json:"sampledValue"`
+		} `json:"transactionData"`
+	}
+	if json.Unmarshal(rawPayload, &p) != nil || len(p.TransactionData) == 0 {
+		return
+	}
+	var prevWh int64
+	hasPrev := false
+	for _, mv := range p.TransactionData {
+		for _, sv := range mv.SampledValue {
+			m := strings.TrimSpace(sv.Measurand)
+			if m != "" && m != "Energy.Active.Import.Register" {
+				continue
+			}
+			raw := strings.Trim(strings.TrimSpace(string(sv.Value)), `"`)
+			wh, err := rpc.ParseDecimalScaled(raw, 0)
+			if err != nil {
+				continue
+			}
+			if strings.EqualFold(strings.TrimSpace(sv.Unit), "kWh") {
+				wh *= 1000
+			}
+			if hasPrev && wh < prevWh {
+				l.addDiag(lineNo, "error", "ERR_METER_REGISTER_REGRESSION",
+					fmt.Sprintf("StopTransaction.transactionData Energy.Active.Import.Register regressed from %d Wh to %d Wh", prevWh, wh))
+			}
+			prevWh = wh
+			hasPrev = true
+		}
+	}
+	if hasPrev && p.MeterStop != nil && *p.MeterStop < prevWh {
+		l.addDiag(lineNo, "error", "ERR_METER_REGISTER_REGRESSION",
+			fmt.Sprintf("StopTransaction.meterStop (%d Wh) is less than transactionData reading (%d Wh)", *p.MeterStop, prevWh))
+	}
+}
+
 func (l *Linter) checkMeterMonotonicity(lineNo int, nf *rpc.NormalizedFrame) {
 	if !nf.Metrics.HasEnergyRegister {
 		return
@@ -408,27 +590,54 @@ func (l *Linter) checkMeterMonotonicity(lineNo int, nf *rpc.NormalizedFrame) {
 			key = mapped
 		}
 	}
+	curTS, curErr := time.Parse(time.RFC3339Nano, nf.ChargerTimestamp)
+	cur := energyTrack{
+		wh:        nf.Metrics.EnergyRegisterWh,
+		timestamp: nf.ChargerTimestamp,
+		ts:        curTS,
+		hasTS:     nf.ChargerTimestamp != "" && curErr == nil,
+	}
 	prev, ok := l.lastEnergy[key]
 	if !ok {
-		l.lastEnergy[key] = energyTrack{wh: nf.Metrics.EnergyRegisterWh, timestamp: nf.ChargerTimestamp}
+		l.lastEnergy[key] = cur
+		l.energyHist[key] = []energyTrack{cur}
 		return
 	}
 
-	// If offline replay is out of order in time (strictly older timestamp), skip regression error.
-	if nf.OfflineReplay && nf.ChargerTimestamp != "" && prev.timestamp != "" {
-		tNew, err1 := time.Parse(time.RFC3339, nf.ChargerTimestamp)
-		tOld, err2 := time.Parse(time.RFC3339, prev.timestamp)
-		if err1 == nil && err2 == nil && tNew.Before(tOld) {
-			return
+	if nf.OfflineReplay && cur.hasTS {
+		for _, h := range l.energyHist[key] {
+			if !h.hasTS {
+				continue
+			}
+			if cur.ts.Before(h.ts) && cur.wh > h.wh {
+				l.addDiag(lineNo, "error", "ERR_METER_REGISTER_REGRESSION",
+					fmt.Sprintf("%s Energy.Active.Import.Register regressed chronologically: %d Wh @ %s > %d Wh @ %s",
+						key, cur.wh, cur.timestamp, h.wh, h.timestamp))
+				return
+			}
+			if cur.ts.After(h.ts) && cur.wh < h.wh {
+				l.addDiag(lineNo, "error", "ERR_METER_REGISTER_REGRESSION",
+					fmt.Sprintf("%s Energy.Active.Import.Register regressed chronologically: %d Wh @ %s < %d Wh @ %s",
+						key, cur.wh, cur.timestamp, h.wh, h.timestamp))
+				return
+			}
 		}
-	}
-
-	if nf.Metrics.EnergyRegisterWh < prev.wh {
-		l.addDiag(lineNo, "error", "ERR_METER_REGISTER_REGRESSION",
-			fmt.Sprintf("%s Energy.Active.Import.Register regressed from %d Wh to %d Wh", key, prev.wh, nf.Metrics.EnergyRegisterWh))
+		l.energyHist[key] = append(l.energyHist[key], cur)
+		if !prev.hasTS || !cur.ts.Before(prev.ts) {
+			if cur.wh >= prev.wh {
+				l.lastEnergy[key] = cur
+			}
+		}
 		return
 	}
-	l.lastEnergy[key] = energyTrack{wh: nf.Metrics.EnergyRegisterWh, timestamp: nf.ChargerTimestamp}
+
+	if cur.wh < prev.wh {
+		l.addDiag(lineNo, "error", "ERR_METER_REGISTER_REGRESSION",
+			fmt.Sprintf("%s Energy.Active.Import.Register regressed from %d Wh to %d Wh", key, prev.wh, cur.wh))
+		return
+	}
+	l.lastEnergy[key] = cur
+	l.energyHist[key] = append(l.energyHist[key], cur)
 }
 
 func (l *Linter) checkChargingProfile(lineNo int, rawPayload json.RawMessage) {
@@ -470,19 +679,12 @@ func (l *Linter) checkChargingProfile(lineNo int, rawPayload json.RawMessage) {
 		ChargingSchedule       *struct {
 			ChargingRateUnit       string `json:"chargingRateUnit"`
 			ChargingSchedulePeriod []struct {
-				StartPeriod  *int64      `json:"startPeriod"`
-				Limit        json.Number `json:"limit"`
-				NumberPhases *int        `json:"numberPhases"`
+				StartPeriod  *int64          `json:"startPeriod"`
+				Limit        json.RawMessage `json:"limit"`
+				NumberPhases *int            `json:"numberPhases"`
+				PhaseToUse   *int            `json:"phaseToUse"`
 			} `json:"chargingSchedulePeriod"`
 		} `json:"chargingSchedule"`
-		ChargingScheduleList []struct {
-			ChargingRateUnit       string `json:"chargingRateUnit"`
-			ChargingSchedulePeriod []struct {
-				StartPeriod  *int64      `json:"startPeriod"`
-				Limit        json.Number `json:"limit"`
-				NumberPhases *int        `json:"numberPhases"`
-			} `json:"chargingSchedulePeriod"`
-		} `json:"chargingScheduleList"` // fallback
 	}
 	// Also support OCPP 2.0.1 array chargingProfile.chargingSchedule[].
 	var prof201 struct {
@@ -494,25 +696,46 @@ func (l *Linter) checkChargingProfile(lineNo int, rawPayload json.RawMessage) {
 		ChargingProfileKind    string          `json:"chargingProfileKind"`
 		RecurrencyKind         string          `json:"recurrencyKind"`
 		ChargingSchedule       []struct {
+			ID                     *int   `json:"id"`
 			ChargingRateUnit       string `json:"chargingRateUnit"`
 			ChargingSchedulePeriod []struct {
-				StartPeriod  *int64      `json:"startPeriod"`
-				Limit        json.Number `json:"limit"`
-				NumberPhases *int        `json:"numberPhases"`
+				StartPeriod  *int64          `json:"startPeriod"`
+				Limit        json.RawMessage `json:"limit"`
+				NumberPhases *int            `json:"numberPhases"`
+				PhaseToUse   *int            `json:"phaseToUse"`
 			} `json:"chargingSchedulePeriod"`
 		} `json:"chargingSchedule"`
 	}
 
+	effVer := l.effectiveVersion(rpc.VersionUnknown)
+	if len(p.CSChargingProfiles) > 0 && effVer == rpc.Version201 {
+		l.addDiag(lineNo, "error", "ERR_INVALID_CHARGING_PROFILE", "csChargingProfiles is OCPP 1.6-only; use chargingProfile in OCPP 2.0.1")
+	}
+	if len(p.ChargingProfile) > 0 && effVer == rpc.Version16 {
+		l.addDiag(lineNo, "error", "ERR_INVALID_CHARGING_PROFILE", "chargingProfile is OCPP 2.0.1-only; use csChargingProfiles in OCPP 1.6")
+	}
 	if err := json.Unmarshal(profRaw, &prof); err == nil && prof.ChargingSchedule != nil {
-		l.validateProfileMeta(lineNo, hasTargetID, targetID, prof.ChargingProfileID, prof.ID, prof.TransactionID, prof.ChargingProfilePurpose, prof.ChargingProfileKind, prof.RecurrencyKind)
-		l.validateProfileFields(lineNo, prof.StackLevel, prof.ChargingProfilePurpose, prof.ChargingProfileKind,
+		if effVer == rpc.Version201 {
+			l.addDiag(lineNo, "error", "ERR_INVALID_CHARGING_PROFILE", "OCPP 2.0.1 chargingSchedule must be an array")
+		}
+		l.validateProfileMeta(lineNo, rpc.Version16, hasTargetID, targetID, prof.ChargingProfileID, prof.ID, prof.TransactionID, prof.ChargingProfilePurpose, prof.ChargingProfileKind, prof.RecurrencyKind)
+		l.validateProfileFields(lineNo, rpc.Version16, prof.StackLevel, prof.ChargingProfilePurpose, prof.ChargingProfileKind,
 			prof.ChargingSchedule.ChargingRateUnit, toPeriods(prof.ChargingSchedule.ChargingSchedulePeriod))
 		return
 	}
 	if err := json.Unmarshal(profRaw, &prof201); err == nil && len(prof201.ChargingSchedule) > 0 {
-		l.validateProfileMeta(lineNo, hasTargetID, targetID, prof201.ChargingProfileID, prof201.ID, prof201.TransactionID, prof201.ChargingProfilePurpose, prof201.ChargingProfileKind, prof201.RecurrencyKind)
-		for _, sched := range prof201.ChargingSchedule {
-			l.validateProfileFields(lineNo, prof201.StackLevel, prof201.ChargingProfilePurpose, prof201.ChargingProfileKind,
+		if effVer == rpc.Version16 {
+			l.addDiag(lineNo, "error", "ERR_INVALID_CHARGING_PROFILE", "OCPP 1.6 chargingSchedule must be an object, not an array")
+		}
+		if len(prof201.ChargingSchedule) > 3 {
+			l.addDiag(lineNo, "error", "ERR_INVALID_CHARGING_PROFILE", fmt.Sprintf("OCPP 2.0.1 chargingSchedule maxItems is 3, got %d", len(prof201.ChargingSchedule)))
+		}
+		l.validateProfileMeta(lineNo, rpc.Version201, hasTargetID, targetID, prof201.ChargingProfileID, prof201.ID, prof201.TransactionID, prof201.ChargingProfilePurpose, prof201.ChargingProfileKind, prof201.RecurrencyKind)
+		for i, sched := range prof201.ChargingSchedule {
+			if sched.ID == nil {
+				l.addDiag(lineNo, "error", "ERR_INVALID_CHARGING_PROFILE", fmt.Sprintf("OCPP 2.0.1 chargingSchedule[%d].id is required", i))
+			}
+			l.validateProfileFields(lineNo, rpc.Version201, prof201.StackLevel, prof201.ChargingProfilePurpose, prof201.ChargingProfileKind,
 				sched.ChargingRateUnit, toPeriods(sched.ChargingSchedulePeriod))
 		}
 		return
@@ -520,12 +743,21 @@ func (l *Linter) checkChargingProfile(lineNo int, rawPayload json.RawMessage) {
 	l.addDiag(lineNo, "error", "ERR_INVALID_CHARGING_PROFILE", "missing or invalid chargingSchedule in SetChargingProfile")
 }
 
-func (l *Linter) validateProfileMeta(lineNo int, hasTargetID bool, targetID int, profileID, id201 *int, txIDRaw json.RawMessage, purpose, kind, recurrency string) {
-	if profileID == nil && id201 == nil {
-		l.addDiag(lineNo, "error", "ERR_INVALID_CHARGING_PROFILE", "missing chargingProfileId / id")
+func (l *Linter) validateProfileMeta(lineNo int, ver rpc.Version, hasTargetID bool, targetID int, profileID, id201 *int, txIDRaw json.RawMessage, purpose, kind, recurrency string) {
+	if ver == rpc.Version16 {
+		if profileID == nil {
+			l.addDiag(lineNo, "error", "ERR_INVALID_CHARGING_PROFILE", "OCPP 1.6 requires chargingProfileId")
+		}
+	} else {
+		if id201 == nil {
+			l.addDiag(lineNo, "error", "ERR_INVALID_CHARGING_PROFILE", "OCPP 2.0.1 requires id")
+		}
 	}
 	if kind == "Recurring" && recurrency != "Daily" && recurrency != "Weekly" {
 		l.addDiag(lineNo, "error", "ERR_INVALID_CHARGING_PROFILE", fmt.Sprintf("Recurring chargingProfileKind requires recurrencyKind Daily or Weekly, got %q", recurrency))
+	}
+	if hasNonEmptyRawID(txIDRaw) && purpose != "TxProfile" {
+		l.addDiag(lineNo, "error", "ERR_INVALID_CHARGING_PROFILE", fmt.Sprintf("transactionId is only allowed for TxProfile, got %q", purpose))
 	}
 	switch purpose {
 	case "TxProfile":
@@ -539,9 +771,25 @@ func (l *Linter) validateProfileMeta(lineNo int, hasTargetID bool, targetID int,
 		if !hasTargetID || targetID < 0 {
 			l.addDiag(lineNo, "error", "ERR_INVALID_CHARGING_PROFILE", "TxDefaultProfile requires connectorId/evseId >= 0")
 		}
-	case "ChargePointMaxProfile", "ChargingStationMaxProfile", "ChargingStationExternalConstraints":
+	case "ChargePointMaxProfile":
+		if ver == rpc.Version201 {
+			l.addDiag(lineNo, "error", "ERR_INVALID_CHARGING_PROFILE", "ChargePointMaxProfile is OCPP 1.6-only; use ChargingStationMaxProfile in 2.0.1")
+		}
 		if !hasTargetID || targetID != 0 {
-			l.addDiag(lineNo, "error", "ERR_INVALID_CHARGING_PROFILE", fmt.Sprintf("%s requires connectorId/evseId == 0", purpose))
+			l.addDiag(lineNo, "error", "ERR_INVALID_CHARGING_PROFILE", "ChargePointMaxProfile requires connectorId == 0")
+		}
+		if kind == "Relative" {
+			l.addDiag(lineNo, "error", "ERR_INVALID_CHARGING_PROFILE", "ChargePointMaxProfile must not use chargingProfileKind Relative")
+		}
+	case "ChargingStationMaxProfile", "ChargingStationExternalConstraints":
+		if ver == rpc.Version16 {
+			l.addDiag(lineNo, "error", "ERR_INVALID_CHARGING_PROFILE", fmt.Sprintf("%s is OCPP 2.0.1-only", purpose))
+		}
+		if !hasTargetID || targetID != 0 {
+			l.addDiag(lineNo, "error", "ERR_INVALID_CHARGING_PROFILE", fmt.Sprintf("%s requires evseId == 0", purpose))
+		}
+		if purpose == "ChargingStationMaxProfile" && kind == "Relative" {
+			l.addDiag(lineNo, "error", "ERR_INVALID_CHARGING_PROFILE", "ChargingStationMaxProfile must not use chargingProfileKind Relative")
 		}
 	}
 }
@@ -556,14 +804,16 @@ func hasNonEmptyRawID(raw json.RawMessage) bool {
 
 type schedPeriod struct {
 	StartPeriod  *int64
-	Limit        json.Number
+	Limit        json.RawMessage
 	NumberPhases *int
+	PhaseToUse   *int
 }
 
 func toPeriods(in []struct {
-	StartPeriod  *int64      `json:"startPeriod"`
-	Limit        json.Number `json:"limit"`
-	NumberPhases *int        `json:"numberPhases"`
+	StartPeriod  *int64          `json:"startPeriod"`
+	Limit        json.RawMessage `json:"limit"`
+	NumberPhases *int            `json:"numberPhases"`
+	PhaseToUse   *int            `json:"phaseToUse"`
 }) []schedPeriod {
 	out := make([]schedPeriod, len(in))
 	for i := range in {
@@ -571,12 +821,13 @@ func toPeriods(in []struct {
 			StartPeriod:  in[i].StartPeriod,
 			Limit:        in[i].Limit,
 			NumberPhases: in[i].NumberPhases,
+			PhaseToUse:   in[i].PhaseToUse,
 		}
 	}
 	return out
 }
 
-func (l *Linter) validateProfileFields(lineNo int, stackLevel *int, purpose, kind, rateUnit string, periods []schedPeriod) {
+func (l *Linter) validateProfileFields(lineNo int, ver rpc.Version, stackLevel *int, purpose, kind, rateUnit string, periods []schedPeriod) {
 	if stackLevel == nil || *stackLevel < 0 {
 		l.addDiag(lineNo, "error", "ERR_INVALID_CHARGING_PROFILE", "stackLevel must be >= 0")
 	}
@@ -597,6 +848,9 @@ func (l *Linter) validateProfileFields(lineNo int, stackLevel *int, purpose, kin
 		l.addDiag(lineNo, "error", "ERR_INVALID_CHARGING_PROFILE", "chargingSchedulePeriod must not be empty")
 		return
 	}
+	if len(periods) > 1024 {
+		l.addDiag(lineNo, "error", "ERR_INVALID_CHARGING_PROFILE", fmt.Sprintf("chargingSchedulePeriod maxItems is 1024, got %d", len(periods)))
+	}
 	prev := int64(-1)
 	for i, per := range periods {
 		if per.StartPeriod == nil {
@@ -613,9 +867,26 @@ func (l *Linter) validateProfileFields(lineNo int, stackLevel *int, purpose, kin
 		if per.NumberPhases != nil && (*per.NumberPhases < 1 || *per.NumberPhases > 3) {
 			l.addDiag(lineNo, "error", "ERR_INVALID_CHARGING_PROFILE", fmt.Sprintf("period[%d].numberPhases (%d) must be between 1 and 3", i, *per.NumberPhases))
 		}
-		lim, err := rpc.ParseDecimalScaled(per.Limit.String(), 3)
+		if per.PhaseToUse != nil {
+			if ver != rpc.Version201 {
+				l.addDiag(lineNo, "error", "ERR_INVALID_CHARGING_PROFILE", fmt.Sprintf("period[%d].phaseToUse is OCPP 2.0.1-only", i))
+			} else if *per.PhaseToUse < 1 || *per.PhaseToUse > 3 || per.NumberPhases == nil || *per.NumberPhases != 1 {
+				l.addDiag(lineNo, "error", "ERR_INVALID_CHARGING_PROFILE", fmt.Sprintf("period[%d].phaseToUse must be 1..3 with numberPhases=1", i))
+			}
+		}
+		limRaw := bytes.TrimSpace(per.Limit)
+		if len(limRaw) == 0 || limRaw[0] == '"' {
+			l.addDiag(lineNo, "error", "ERR_INVALID_CHARGING_PROFILE", fmt.Sprintf("period[%d].limit (%s) must be a JSON number, not string", i, string(limRaw)))
+			continue
+		}
+		limStr := string(limRaw)
+		if dot := strings.IndexByte(limStr, '.'); dot >= 0 && len(limStr)-dot-1 > 1 {
+			l.addDiag(lineNo, "error", "ERR_INVALID_CHARGING_PROFILE", fmt.Sprintf("period[%d].limit (%q) must have at most 1 decimal place (multipleOf 0.1)", i, limStr))
+			continue
+		}
+		lim, err := rpc.ParseDecimalScaled(limStr, 1)
 		if err != nil || lim < 0 {
-			l.addDiag(lineNo, "error", "ERR_INVALID_CHARGING_PROFILE", fmt.Sprintf("period[%d].limit (%q) must be non-negative decimal", i, per.Limit.String()))
+			l.addDiag(lineNo, "error", "ERR_INVALID_CHARGING_PROFILE", fmt.Sprintf("period[%d].limit (%q) must be non-negative decimal", i, limStr))
 		}
 	}
 }
@@ -638,9 +909,11 @@ func (l *Linter) Report() *Report {
 			c   *inFlightCall
 		}
 		var list []pending
-		for d, c := range l.inFlight {
-			if c != nil {
-				list = append(list, pending{dir: d, c: c})
+		for d, q := range l.inFlight {
+			for _, c := range q {
+				if c != nil {
+					list = append(list, pending{dir: d, c: c})
+				}
 			}
 		}
 		sort.Slice(list, func(i, j int) bool {

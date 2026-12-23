@@ -125,7 +125,7 @@ func TestLintQuirkCountAutoDetectHeartbeatAndChargingProfileValidation(t *testin
 	// 1. Quirks counted once (1 coerced_null_payload), leading Heartbeat does not lock --proto auto to 1.6 before 2.0.1 TransactionEvent.
 	trace := `[2,"hb1","Heartbeat",null]
 [3,"hb1",{"currentTime":"2026-12-10T10:00:00Z"}]
-[2,"tx1","TransactionEvent",{"eventType":"Started","timestamp":"2026-12-10T10:00:01Z","evse":{"id":1,"connectorId":1},"transactionInfo":{"transactionId":"tx-auto"}}]
+[2,"tx1","TransactionEvent",{"eventType":"Started","timestamp":"2026-12-10T10:00:01Z","triggerReason":"Authorized","seqNo":0,"evse":{"id":1,"connectorId":1},"transactionInfo":{"transactionId":"tx-auto"}}]
 [3,"tx1",{}]
 `
 	rep := LintJSONL([]byte(trace), rpc.VersionUnknown)
@@ -152,7 +152,7 @@ func TestLintQuirkCountAutoDetectHeartbeatAndChargingProfileValidation(t *testin
 		msgs = append(msgs, d.Message)
 	}
 	joined := strings.Join(msgs, " | ")
-	for _, substr := range []string{"ChargingStationExternalConstraints requires connectorId/evseId == 0", "startPeriod is required", "numberPhases"} {
+	for _, substr := range []string{"ChargingStationExternalConstraints requires evseId == 0", "startPeriod is required", "numberPhases"} {
 		if !strings.Contains(joined, substr) {
 			t.Fatalf("expected diagnostic containing %q, got %q", substr, joined)
 		}

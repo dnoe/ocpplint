@@ -94,8 +94,9 @@ type Conn struct {
 	maxFrame     atomic.Int64
 	fragTimeout  time.Duration
 
-	deadlineMu   sync.Mutex
-	readDeadline time.Time
+	deadlineMu    sync.Mutex
+	readDeadline  time.Time
+	writeDeadline time.Time
 
 	dataWriteMu sync.Mutex
 	writeMu     sync.Mutex
@@ -159,8 +160,12 @@ func Upgrade(w http.ResponseWriter, r *http.Request, subprotocols []string) (*Co
 		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
 		return nil, ErrBadHandshake
 	}
+	if !r.ProtoAtLeast(1, 1) {
+		http.Error(w, "Bad Request: HTTP/1.1 required", http.StatusBadRequest)
+		return nil, ErrBadHandshake
+	}
 	if !headerContainsToken(r.Header, "Connection", "upgrade") ||
-		!strings.EqualFold(strings.TrimSpace(r.Header.Get("Upgrade")), "websocket") {
+		!headerContainsToken(r.Header, "Upgrade", "websocket") {
 		http.Error(w, "Bad Request: Upgrade required", http.StatusBadRequest)
 		return nil, ErrBadHandshake
 	}
@@ -170,6 +175,10 @@ func Upgrade(w http.ResponseWriter, r *http.Request, subprotocols []string) (*Co
 		return nil, ErrBadHandshake
 	}
 	wsKey := strings.TrimSpace(r.Header.Get("Sec-WebSocket-Key"))
+	if len(wsKey) != 24 {
+		http.Error(w, "Bad Request: invalid Sec-WebSocket-Key", http.StatusBadRequest)
+		return nil, ErrBadHandshake
+	}
 	if decoded, err := base64.StdEncoding.DecodeString(wsKey); err != nil || len(decoded) != 16 {
 		http.Error(w, "Bad Request: invalid Sec-WebSocket-Key", http.StatusBadRequest)
 		return nil, ErrBadHandshake
@@ -272,6 +281,9 @@ func Dial(ctx context.Context, rawURL string, opts DialOptions) (*Conn, error) {
 	if scheme != "ws" && scheme != "wss" {
 		return nil, fmt.Errorf("ws: unsupported scheme %q", u.Scheme)
 	}
+	if u.Hostname() == "" {
+		return nil, fmt.Errorf("%w: empty hostname in URL", ErrBadHandshake)
+	}
 	host := u.Host
 	if u.Port() == "" {
 		defaultPort := "80"
@@ -335,9 +347,13 @@ func Dial(ctx context.Context, rawURL string, opts DialOptions) (*Conn, error) {
 
 	user := opts.Username
 	pass := opts.Password
-	if user == "" && u.User != nil {
+	if user == "" && pass == "" && u.User != nil {
 		user = u.User.Username()
 		pass, _ = u.User.Password()
+	}
+	if strings.Contains(user, ":") {
+		_ = netConn.Close()
+		return nil, fmt.Errorf("%w: Basic Auth username must not contain ':'", ErrBadHandshake)
 	}
 
 	var reqBuf strings.Builder
@@ -384,8 +400,10 @@ func Dial(ctx context.Context, rawURL string, opts DialOptions) (*Conn, error) {
 		return nil, fmt.Errorf("ws: write handshake: %w", err)
 	}
 
+	const maxHandshakeHeaderBytes = 64 << 10
+	hlr := &handshakeLimitReader{r: netConn, remaining: maxHandshakeHeaderBytes}
 	br := readerPool.Get().(*bufio.Reader)
-	br.Reset(netConn)
+	br.Reset(hlr)
 	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodGet})
 	if err != nil {
 		br.Reset(nil)
@@ -393,6 +411,7 @@ func Dial(ctx context.Context, rawURL string, opts DialOptions) (*Conn, error) {
 		_ = netConn.Close()
 		return nil, fmt.Errorf("ws: read handshake response: %w", err)
 	}
+	hlr.done.Store(true)
 	if resp.StatusCode != http.StatusSwitchingProtocols {
 		_ = resp.Body.Close()
 		br.Reset(nil)
@@ -400,7 +419,7 @@ func Dial(ctx context.Context, rawURL string, opts DialOptions) (*Conn, error) {
 		_ = netConn.Close()
 		return nil, fmt.Errorf("%w: HTTP %d", ErrBadHandshake, resp.StatusCode)
 	}
-	if !strings.EqualFold(strings.TrimSpace(resp.Header.Get("Upgrade")), "websocket") ||
+	if !headerContainsToken(resp.Header, "Upgrade", "websocket") ||
 		!headerContainsToken(resp.Header, "Connection", "upgrade") {
 		br.Reset(nil)
 		readerPool.Put(br)
@@ -414,8 +433,41 @@ func Dial(ctx context.Context, rawURL string, opts DialOptions) (*Conn, error) {
 		_ = netConn.Close()
 		return nil, fmt.Errorf("%w: Sec-WebSocket-Accept mismatch", ErrBadHandshake)
 	}
-	subproto := strings.TrimSpace(resp.Header.Get("Sec-WebSocket-Protocol"))
-	if len(opts.Subprotocols) > 0 {
+	if len(resp.Header.Values("Sec-WebSocket-Extensions")) > 0 {
+		_ = resp.Body.Close()
+		br.Reset(nil)
+		readerPool.Put(br)
+		_ = netConn.Close()
+		return nil, fmt.Errorf("%w: unsolicited Sec-WebSocket-Extensions header", ErrBadHandshake)
+	}
+	spVals := resp.Header.Values("Sec-WebSocket-Protocol")
+	var subproto string
+	if len(spVals) > 1 {
+		_ = resp.Body.Close()
+		br.Reset(nil)
+		readerPool.Put(br)
+		_ = netConn.Close()
+		return nil, fmt.Errorf("%w: duplicate Sec-WebSocket-Protocol headers", ErrBadHandshake)
+	}
+	if len(spVals) == 1 {
+		subproto = strings.TrimSpace(spVals[0])
+		if strings.Contains(subproto, ",") {
+			_ = resp.Body.Close()
+			br.Reset(nil)
+			readerPool.Put(br)
+			_ = netConn.Close()
+			return nil, fmt.Errorf("%w: multiple Sec-WebSocket-Protocol values", ErrBadHandshake)
+		}
+	}
+	if len(opts.Subprotocols) == 0 {
+		if subproto != "" {
+			_ = resp.Body.Close()
+			br.Reset(nil)
+			readerPool.Put(br)
+			_ = netConn.Close()
+			return nil, fmt.Errorf("%w: unsolicited Sec-WebSocket-Protocol %q", ErrBadHandshake, subproto)
+		}
+	} else {
 		matched := false
 		for _, sp := range opts.Subprotocols {
 			if subproto != "" && strings.EqualFold(strings.TrimSpace(sp), subproto) {
@@ -509,6 +561,9 @@ func (c *Conn) SetReadDeadline(t time.Time) error {
 
 // SetWriteDeadline sets the write deadline on the underlying connection.
 func (c *Conn) SetWriteDeadline(t time.Time) error {
+	c.deadlineMu.Lock()
+	c.writeDeadline = t
+	c.deadlineMu.Unlock()
 	return c.conn.SetWriteDeadline(t)
 }
 
@@ -516,6 +571,7 @@ func (c *Conn) SetWriteDeadline(t time.Time) error {
 func (c *Conn) SetDeadline(t time.Time) error {
 	c.deadlineMu.Lock()
 	c.readDeadline = t
+	c.writeDeadline = t
 	c.deadlineMu.Unlock()
 	return c.conn.SetDeadline(t)
 }
@@ -786,6 +842,21 @@ func (c *Conn) readFrame() (fin bool, rsv byte, op byte, payload []byte, err err
 	masked := (hdr[1] & 0x80) != 0
 	length := uint64(hdr[1] & 0x7F)
 
+	if rsv != 0 {
+		_ = c.CloseWithCode(CloseProtocolError, "reserved bits unsupported")
+		return false, 0, 0, nil, ErrProtocolViolation
+	}
+	switch op {
+	case OpContinuation, OpText, OpBinary, OpClose, OpPing, OpPong:
+	default:
+		_ = c.CloseWithCode(CloseProtocolError, "unknown opcode")
+		return false, 0, 0, nil, ErrProtocolViolation
+	}
+	if op&0x08 != 0 && (!fin || length > 125) {
+		_ = c.CloseWithCode(CloseProtocolError, "invalid control frame")
+		return false, 0, 0, nil, ErrProtocolViolation
+	}
+
 	if c.isServer && !masked {
 		_ = c.CloseWithCode(CloseProtocolError, "client frames must be masked")
 		return false, 0, 0, nil, ErrProtocolViolation
@@ -865,6 +936,9 @@ func (c *Conn) readFrame() (fin bool, rsv byte, op byte, payload []byte, err err
 
 // WriteText writes a complete RFC 6455 text frame.
 func (c *Conn) WriteText(payload []byte) error {
+	if !utf8.Valid(payload) {
+		return ErrProtocolViolation
+	}
 	c.dataWriteMu.Lock()
 	defer c.dataWriteMu.Unlock()
 	return c.writeFrame(true, OpText, payload)
@@ -895,6 +969,12 @@ func (c *Conn) WritePong(payload []byte) error {
 
 // WriteFragmentedText sends a text payload split across multiple RFC 6455 fragments of chunkSize bytes.
 func (c *Conn) WriteFragmentedText(payload []byte, chunkSize int) error {
+	if len(payload) > c.getMaxFrame() {
+		return ErrFrameTooLarge
+	}
+	if !utf8.Valid(payload) {
+		return ErrProtocolViolation
+	}
 	c.dataWriteMu.Lock()
 	defer c.dataWriteMu.Unlock()
 	if chunkSize <= 0 || len(payload) <= chunkSize {
@@ -962,6 +1042,9 @@ func (c *Conn) writeCloseFrame(code uint16, reason string) error {
 	if c == nil || c.closed.Load() {
 		return ErrClosed
 	}
+	if !isValidWireCloseCode(code) {
+		return ErrProtocolViolation
+	}
 	reason = strings.ToValidUTF8(reason, "")
 	reason = truncateUTF8Bytes(reason, 123)
 	buf := make([]byte, 2+len(reason))
@@ -983,8 +1066,20 @@ func (c *Conn) writeFrame(fin bool, op byte, payload []byte) error {
 	if c.closed.Load() {
 		return ErrClosed
 	}
-	_ = c.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
-	defer func() { _ = c.conn.SetWriteDeadline(time.Time{}) }()
+	c.deadlineMu.Lock()
+	callerWD := c.writeDeadline
+	c.deadlineMu.Unlock()
+	dl := time.Now().Add(5 * time.Second)
+	if !callerWD.IsZero() && callerWD.Before(dl) {
+		dl = callerWD
+	}
+	_ = c.conn.SetWriteDeadline(dl)
+	defer func() {
+		c.deadlineMu.Lock()
+		wd := c.writeDeadline
+		c.deadlineMu.Unlock()
+		_ = c.conn.SetWriteDeadline(wd)
+	}()
 
 	var hdr [14]byte
 	hdrLen := 2
@@ -1060,6 +1155,27 @@ func writeAll(w io.Writer, b []byte) error {
 		b = b[n:]
 	}
 	return nil
+}
+
+type handshakeLimitReader struct {
+	r         io.Reader
+	remaining int64
+	done      atomic.Bool
+}
+
+func (h *handshakeLimitReader) Read(p []byte) (int, error) {
+	if h.done.Load() {
+		return h.r.Read(p)
+	}
+	if h.remaining <= 0 {
+		return 0, fmt.Errorf("%w: handshake response headers exceed limit", ErrBadHandshake)
+	}
+	if int64(len(p)) > h.remaining {
+		p = p[:h.remaining]
+	}
+	n, err := h.r.Read(p)
+	h.remaining -= int64(n)
+	return n, err
 }
 
 func headerContainsToken(h http.Header, key, token string) bool {

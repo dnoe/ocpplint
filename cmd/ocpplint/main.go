@@ -138,12 +138,44 @@ func readArgOrFile(args []string, stdin io.Reader) ([]byte, error) {
 	if len(args) == 0 || args[0] == "-" {
 		return readAllCapped(stdin, maxStdinBytes)
 	}
-	arg := args[0]
+	return readSingleArgOrFile(args[0])
+}
+
+func readSingleArgOrFile(arg string) ([]byte, error) {
+	if info, err := os.Stat(arg); err == nil && !info.IsDir() {
+		f, err := os.Open(arg)
+		if err != nil {
+			return nil, err
+		}
+		defer f.Close()
+		return readAllCapped(f, maxStdinBytes)
+	}
 	trimmed := strings.TrimSpace(arg)
 	if strings.HasPrefix(trimmed, "[") || strings.HasPrefix(trimmed, "{") {
+		if len(arg) > maxStdinBytes {
+			return nil, fmt.Errorf("input exceeds %d bytes", maxStdinBytes)
+		}
 		return []byte(arg), nil
 	}
-	return os.ReadFile(arg)
+	f, err := os.Open(arg)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return readAllCapped(f, maxStdinBytes)
+}
+
+func parseProtoHintStrict(s string) (rpc.Version, error) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "", "auto":
+		return rpc.VersionUnknown, nil
+	case "1.6", "ocpp1.6", "1.6j", "ocpp1.6j":
+		return rpc.Version16, nil
+	case "2.0.1", "ocpp2.0.1", "201":
+		return rpc.Version201, nil
+	default:
+		return rpc.VersionUnknown, fmt.Errorf("invalid --proto %q (expected auto|1.6|2.0.1)", s)
+	}
 }
 
 func cmdCheck(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
@@ -154,28 +186,71 @@ func cmdCheck(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if err := fs.Parse(reorderFlags(fs, args)); err != nil {
 		return 2
 	}
-	raw, err := readArgOrFile(fs.Args(), stdin)
-	if err != nil {
-		fmt.Fprintf(stderr, "read error: %v\n", err)
+	hint, herr := parseProtoHintStrict(*protoFlag)
+	if herr != nil {
+		fmt.Fprintf(stderr, "%v\n", herr)
 		return 2
 	}
-	rep := state.LintJSONL(raw, parseProtoHint(*protoFlag))
+	pos := fs.Args()
+	if len(pos) <= 1 {
+		raw, err := readArgOrFile(pos, stdin)
+		if err != nil {
+			fmt.Fprintf(stderr, "read error: %v\n", err)
+			return 2
+		}
+		rep := state.LintJSONL(raw, hint)
+		if *jsonOut {
+			enc := json.NewEncoder(stdout)
+			enc.SetIndent("", "  ")
+			_ = enc.Encode(rep)
+		} else {
+			status := "PASS"
+			if !rep.OK {
+				status = "FAIL"
+			}
+			fmt.Fprintf(stdout, "%s  proto=%s  frames=%d  errors=%d  warnings=%d  quirks=%d\n",
+				status, rep.Protocol, rep.Frames, rep.Errors, rep.Warnings, rep.QuirksCount)
+			for _, d := range rep.Diagnostics {
+				fmt.Fprintf(stdout, "  line %d [%s] %s: %s\n", d.Line, strings.ToUpper(d.Severity), d.Code, d.Message)
+			}
+		}
+		if !rep.OK {
+			return 1
+		}
+		return 0
+	}
+	allOK := true
+	reports := make([]map[string]any, 0, len(pos))
+	for _, p := range pos {
+		raw, err := readSingleArgOrFile(p)
+		if err != nil {
+			fmt.Fprintf(stderr, "%s: read error: %v\n", p, err)
+			return 2
+		}
+		rep := state.LintJSONL(raw, hint)
+		if !rep.OK {
+			allOK = false
+		}
+		if *jsonOut {
+			reports = append(reports, map[string]any{"file": p, "report": rep})
+		} else {
+			status := "PASS"
+			if !rep.OK {
+				status = "FAIL"
+			}
+			fmt.Fprintf(stdout, "%s  %s  proto=%s  frames=%d  errors=%d  warnings=%d  quirks=%d\n",
+				status, p, rep.Protocol, rep.Frames, rep.Errors, rep.Warnings, rep.QuirksCount)
+			for _, d := range rep.Diagnostics {
+				fmt.Fprintf(stdout, "  line %d [%s] %s: %s\n", d.Line, strings.ToUpper(d.Severity), d.Code, d.Message)
+			}
+		}
+	}
 	if *jsonOut {
 		enc := json.NewEncoder(stdout)
 		enc.SetIndent("", "  ")
-		_ = enc.Encode(rep)
-	} else {
-		status := "PASS"
-		if !rep.OK {
-			status = "FAIL"
-		}
-		fmt.Fprintf(stdout, "%s  proto=%s  frames=%d  errors=%d  warnings=%d  quirks=%d\n",
-			status, rep.Protocol, rep.Frames, rep.Errors, rep.Warnings, rep.QuirksCount)
-		for _, d := range rep.Diagnostics {
-			fmt.Fprintf(stdout, "  line %d [%s] %s: %s\n", d.Line, strings.ToUpper(d.Severity), d.Code, d.Message)
-		}
+		_ = enc.Encode(map[string]any{"ok": allOK, "results": reports})
 	}
-	if !rep.OK {
+	if !allOK {
 		return 1
 	}
 	return 0
@@ -229,6 +304,10 @@ func cmdRedact(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if err := fs.Parse(reorderFlags(fs, args)); err != nil {
 		return 2
 	}
+	if fs.NArg() > 1 {
+		fmt.Fprintln(stderr, "redact accepts at most one input file or '-'")
+		return 2
+	}
 	raw, err := readArgOrFile(fs.Args(), stdin)
 	if err != nil {
 		fmt.Fprintf(stderr, "read error: %v\n", err)
@@ -274,12 +353,20 @@ func cmdNormalize(args []string, stdin io.Reader, stdout, stderr io.Writer, clie
 	if err := fs.Parse(reorderFlags(fs, args)); err != nil {
 		return 2
 	}
+	if fs.NArg() > 1 {
+		fmt.Fprintln(stderr, "normalize accepts at most one input file or '-'")
+		return 2
+	}
+	hint, herr := parseProtoHintStrict(*protoFlag)
+	if herr != nil {
+		fmt.Fprintf(stderr, "%v\n", herr)
+		return 2
+	}
 	raw, err := readArgOrFile(fs.Args(), stdin)
 	if err != nil {
 		fmt.Fprintf(stderr, "read error: %v\n", err)
 		return 2
 	}
-	hint := parseProtoHint(*protoFlag)
 	if !*useAPI {
 		trimmed := bytes.TrimSpace(raw)
 		if bytes.Contains(trimmed, []byte("\n")) {
@@ -305,8 +392,26 @@ func cmdNormalize(args []string, stdin io.Reader, stdout, stderr io.Writer, clie
 		fmt.Fprintln(stderr, "missing $OCPPHOOK_API_KEY for --api")
 		return 3
 	}
-	endpoint := strings.TrimRight(*apiBase, "/") + "/v1/normalize?proto=" + url.QueryEscape(*protoFlag)
-	req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(raw))
+	parsedBase, err := url.Parse(strings.TrimSpace(*apiBase))
+	if err != nil || parsedBase.Host == "" {
+		fmt.Fprintf(stderr, "invalid --base-url %q\n", *apiBase)
+		return 2
+	}
+	if strings.EqualFold(parsedBase.Scheme, "http") {
+		h := strings.ToLower(parsedBase.Hostname())
+		if h != "localhost" && h != "127.0.0.1" && h != "::1" {
+			fmt.Fprintf(stderr, "refusing to send API key over cleartext http:// to %q (use https://)\n", parsedBase.Host)
+			return 2
+		}
+	} else if !strings.EqualFold(parsedBase.Scheme, "https") {
+		fmt.Fprintf(stderr, "unsupported --base-url scheme %q\n", parsedBase.Scheme)
+		return 2
+	}
+	parsedBase.Path = strings.TrimRight(parsedBase.Path, "/") + "/v1/normalize"
+	q := parsedBase.Query()
+	q.Set("proto", *protoFlag)
+	parsedBase.RawQuery = q.Encode()
+	req, err := http.NewRequest(http.MethodPost, parsedBase.String(), bytes.NewReader(raw))
 	if err != nil {
 		fmt.Fprintf(stderr, "request error: %v\n", err)
 		return 2
@@ -319,10 +424,23 @@ func cmdNormalize(args []string, stdin io.Reader, stdout, stderr io.Writer, clie
 		return 2
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusTooManyRequests {
+	body, rerr := io.ReadAll(io.LimitReader(resp.Body, (4<<20)+1))
+	if rerr != nil {
+		fmt.Fprintf(stderr, "response read error: %v\n", rerr)
+		return 2
+	}
+	if len(body) > 4<<20 {
+		fmt.Fprintln(stderr, "response exceeds 4 MiB limit")
+		return 2
+	}
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusPaymentRequired ||
+		resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests {
 		fmt.Fprintf(stderr, "HTTP %d: %s\n", resp.StatusCode, strings.TrimSpace(string(body)))
 		return 3
+	}
+	if resp.StatusCode >= 500 {
+		fmt.Fprintf(stderr, "HTTP %d: %s\n", resp.StatusCode, strings.TrimSpace(string(body)))
+		return 2
 	}
 	if resp.StatusCode >= 400 {
 		fmt.Fprintf(stderr, "HTTP %d: %s\n", resp.StatusCode, strings.TrimSpace(string(body)))
@@ -406,12 +524,18 @@ func cmdSim(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "sim requires --target ws://... or wss://...")
 		return 2
 	}
-
+	if *evseID <= 0 {
+		fmt.Fprintln(stderr, "sim requires --evse > 0")
+		return 2
+	}
+	ver, perr := parseProtoHintStrict(*protoFlag)
+	if perr != nil || ver == rpc.VersionUnknown {
+		fmt.Fprintf(stderr, "invalid sim --proto %q (expected ocpp1.6|ocpp2.0.1)\n", *protoFlag)
+		return 2
+	}
 	subproto := "ocpp2.0.1"
-	ver := rpc.Version201
-	if strings.Contains(strings.ToLower(*protoFlag), "1.6") {
+	if ver == rpc.Version16 {
 		subproto = "ocpp1.6"
-		ver = rpc.Version16
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
@@ -494,6 +618,11 @@ func cmdSim(args []string, stdout, stderr io.Writer) int {
 		st.pendingMu.Lock()
 		st.pendingCalls[uid] = ch
 		st.pendingMu.Unlock()
+		defer func() {
+			st.pendingMu.Lock()
+			delete(st.pendingCalls, uid)
+			st.pendingMu.Unlock()
+		}()
 		if err := conn.WriteText(raw); err != nil {
 			return nil, err
 		}
@@ -512,16 +641,55 @@ func cmdSim(args []string, stdout, stderr io.Writer) int {
 	}
 
 	steps := strings.Split(*flow, ",")
-	seqNo := 1
+	seqNo := 0
+	txStarted := false
+	lastEventTs := time.Now().UTC()
+	nextTs := func() time.Time {
+		t := time.Now().UTC()
+		if !t.After(lastEventTs) {
+			t = lastEventTs.Add(time.Second)
+		}
+		lastEventTs = t
+		return t
+	}
 	emitOfflineBurst := func() int {
 		if *offlineBurst <= 0 {
 			return 0
 		}
-		baseTs := time.Now().UTC().Add(-time.Duration(*offlineBurst) * time.Minute)
 		for i := 0; i < *offlineBurst; i++ {
 			st.registerWh += 100
-			ts := baseTs.Add(time.Duration(i) * time.Minute).Format(time.RFC3339)
+			ts := nextTs().Format(time.RFC3339)
 			if ver == rpc.Version201 {
+				if !txStarted {
+					st.activeTxID = fmt.Sprintf("tx_%d", st.activeTxNum)
+					seqNo = 0
+					if _, err := callCSMS("TransactionEvent", map[string]any{
+						"eventType":     "Started",
+						"timestamp":     ts,
+						"triggerReason": "Authorized",
+						"seqNo":         seqNo,
+						"offline":       true,
+						"evse":          map[string]any{"id": st.evseID, "connectorId": 1},
+						"transactionInfo": map[string]any{
+							"transactionId": st.activeTxID,
+							"chargingState": "Charging",
+						},
+						"meterValue": []map[string]any{{
+							"timestamp": ts,
+							"sampledValue": []map[string]any{{
+								"value":         st.registerWh,
+								"measurand":     "Energy.Active.Import.Register",
+								"unitOfMeasure": map[string]any{"unit": "Wh"},
+							}},
+						}},
+					}); err != nil {
+						fmt.Fprintf(stderr, "offline burst error: %v\n", err)
+						return 1
+					}
+					txStarted = true
+					seqNo++
+					continue
+				}
 				if _, err := callCSMS("TransactionEvent", map[string]any{
 					"eventType":     "Updated",
 					"timestamp":     ts,
@@ -602,8 +770,11 @@ func cmdSim(args []string, stdout, stderr io.Writer) int {
 				var br struct {
 					Status string `json:"status"`
 				}
-				if json.Unmarshal(bootResp.Payload, &br) == nil && strings.EqualFold(strings.TrimSpace(br.Status), "Rejected") {
-					err = fmt.Errorf("BootNotification rejected")
+				if json.Unmarshal(bootResp.Payload, &br) == nil {
+					bs := strings.TrimSpace(br.Status)
+					if strings.EqualFold(bs, "Rejected") || strings.EqualFold(bs, "Pending") {
+						err = fmt.Errorf("BootNotification not accepted: %s", bs)
+					}
 				}
 			}
 		case step == "heartbeat":
@@ -616,6 +787,10 @@ func cmdSim(args []string, stdout, stderr io.Writer) int {
 			err = sendStatus(callCSMS, ver, st.evseID, plugStatus, "NoError")
 		case strings.HasPrefix(step, "auth:"):
 			tag := strings.TrimPrefix(step, "auth:")
+			if ver == rpc.Version16 && len(tag) > 20 {
+				err = fmt.Errorf("OCPP 1.6 idTag %q exceeds 20 characters", tag)
+				break
+			}
 			if ver == rpc.Version201 {
 				var authResp *rpc.Message
 				authResp, err = callCSMS("Authorize", map[string]any{
@@ -632,10 +807,13 @@ func cmdSim(args []string, stdout, stderr io.Writer) int {
 					}
 				}
 				if err == nil {
+					st.activeTxNum++
 					st.activeTxID = fmt.Sprintf("tx_%d", st.activeTxNum)
+					seqNo = 0
+					evTS := nextTs().Format(time.RFC3339)
 					_, err = callCSMS("TransactionEvent", map[string]any{
 						"eventType":     "Started",
-						"timestamp":     time.Now().UTC().Format(time.RFC3339),
+						"timestamp":     evTS,
 						"triggerReason": "Authorized",
 						"seqNo":         seqNo,
 						"evse":          map[string]any{"id": st.evseID, "connectorId": 1},
@@ -645,7 +823,7 @@ func cmdSim(args []string, stdout, stderr io.Writer) int {
 							"chargingState": "Charging",
 						},
 						"meterValue": []map[string]any{{
-							"timestamp": time.Now().UTC().Format(time.RFC3339),
+							"timestamp": evTS,
 							"sampledValue": []map[string]any{{
 								"value":         st.registerWh,
 								"measurand":     "Energy.Active.Import.Register",
@@ -653,6 +831,7 @@ func cmdSim(args []string, stdout, stderr io.Writer) int {
 							}},
 						}},
 					})
+					txStarted = true
 					seqNo++
 				}
 			} else {
@@ -689,6 +868,27 @@ func cmdSim(args []string, stdout, stderr io.Writer) int {
 				}
 			}
 		case strings.HasPrefix(step, "charge:"):
+			if ver == rpc.Version201 && !txStarted {
+				st.activeTxNum++
+				st.activeTxID = fmt.Sprintf("tx_%d", st.activeTxNum)
+				seqNo = 0
+				evTS := nextTs().Format(time.RFC3339)
+				if _, err = callCSMS("TransactionEvent", map[string]any{
+					"eventType":     "Started",
+					"timestamp":     evTS,
+					"triggerReason": "CablePluggedIn",
+					"seqNo":         seqNo,
+					"evse":          map[string]any{"id": st.evseID, "connectorId": 1},
+					"transactionInfo": map[string]any{
+						"transactionId": st.activeTxID,
+						"chargingState": "EVConnected",
+					},
+				}); err != nil {
+					break
+				}
+				txStarted = true
+				seqNo++
+			}
 			limMA := st.limitMilliAmps.Load()
 			amps, mins := parseChargeArgs(strings.TrimPrefix(step, "charge:"), limMA/1000)
 			effMA := amps * 1000
@@ -755,9 +955,14 @@ func cmdSim(args []string, stdout, stderr io.Writer) int {
 			}
 		case step == "unplug":
 			if ver == rpc.Version201 {
+				if !txStarted {
+					err = sendStatus(callCSMS, ver, st.evseID, "Available", "NoError")
+					break
+				}
+				evTS := nextTs().Format(time.RFC3339)
 				_, err = callCSMS("TransactionEvent", map[string]any{
 					"eventType":     "Ended",
-					"timestamp":     time.Now().UTC().Format(time.RFC3339),
+					"timestamp":     evTS,
 					"triggerReason": "EVCommunicationLost",
 					"seqNo":         seqNo,
 					"evse":          map[string]any{"id": st.evseID, "connectorId": 1},
@@ -767,7 +972,7 @@ func cmdSim(args []string, stdout, stderr io.Writer) int {
 						"stoppedReason": "EVDisconnected",
 					},
 					"meterValue": []map[string]any{{
-						"timestamp": time.Now().UTC().Format(time.RFC3339),
+						"timestamp": evTS,
 						"sampledValue": []map[string]any{{
 							"value":         st.registerWh,
 							"measurand":     "Energy.Active.Import.Register",
@@ -775,7 +980,8 @@ func cmdSim(args []string, stdout, stderr io.Writer) int {
 						}},
 					}},
 				})
-				seqNo++
+				txStarted = false
+				seqNo = 0
 				if err == nil {
 					err = sendStatus(callCSMS, ver, st.evseID, "Available", "NoError")
 				}
@@ -813,13 +1019,14 @@ func cmdSim(args []string, stdout, stderr io.Writer) int {
 		}
 		if ver == rpc.Version201 {
 			if _, err := callCSMS("NotifyEvent", map[string]any{
-				"generatedAt": time.Now().UTC().Format(time.RFC3339),
-				"seqNo":       seqNo,
+				"generatedAt": nextTs().Format(time.RFC3339),
+				"seqNo":       0,
 				"eventData": []map[string]any{{
 					"eventId":               1,
-					"timestamp":             time.Now().UTC().Format(time.RFC3339),
+					"timestamp":             nextTs().Format(time.RFC3339),
 					"trigger":               "Alerting",
-					"actualValue":           *fault,
+					"actualValue":           "true",
+					"techCode":              *fault,
 					"eventNotificationType": "HardWiredNotification",
 					"cleared":               false,
 					"component": map[string]any{
@@ -832,7 +1039,6 @@ func cmdSim(args []string, stdout, stderr io.Writer) int {
 				fmt.Fprintf(stderr, "fault notify event error: %v\n", err)
 				return 1
 			}
-			seqNo++
 		}
 	}
 
@@ -857,21 +1063,50 @@ func sendStatus(callCSMS func(string, any) (*rpc.Message, error), ver rpc.Versio
 		})
 		return err
 	}
-	_, err := callCSMS("StatusNotification", map[string]any{
+	payload := map[string]any{
 		"connectorId": evseID,
 		"errorCode":   errorCode,
 		"status":      status,
 		"timestamp":   time.Now().UTC().Format(time.RFC3339),
-	})
+	}
+	if !isValidOCPP16ErrorCode(errorCode) {
+		payload["errorCode"] = "OtherError"
+		payload["vendorErrorCode"] = errorCode
+	}
+	_, err := callCSMS("StatusNotification", payload)
 	return err
+}
+
+func isValidOCPP16ErrorCode(code string) bool {
+	switch code {
+	case "ConnectorLockFailure", "EVCommunicationError", "GroundFailure", "HighTemperature",
+		"InternalError", "LocalListConflict", "NoError", "OtherError",
+		"OverCurrentFailure", "PowerMeterFailure", "PowerSwitchFailure", "ReaderFailure",
+		"ResetFailure", "UnderVoltage", "OverVoltage", "WeakSignal":
+		return true
+	default:
+		return false
+	}
 }
 
 func (s *simState) handleServerCall(msg *rpc.Message, logf func(string, ...any)) []byte {
 	logf("<- CSMS CALL %s [%s]\n", msg.Action, msg.UniqueID)
 	switch msg.Action {
-	case "RemoteStartTransaction", "RequestStartTransaction",
-		"RemoteStopTransaction", "RequestStopTransaction",
-		"SetChargingProfile", "ClearChargingProfile",
+	case "RemoteStartTransaction", "RemoteStopTransaction":
+		if s.proto == rpc.Version201 {
+			b, _ := rpc.BuildCallError(msg.UniqueID, "NotImplemented", "OCPP 1.6-only command", nil)
+			return b
+		}
+		b, _ := rpc.BuildCallResult(msg.UniqueID, map[string]any{"status": "Accepted"})
+		return b
+	case "RequestStartTransaction", "RequestStopTransaction":
+		if s.proto == rpc.Version16 {
+			b, _ := rpc.BuildCallError(msg.UniqueID, "NotImplemented", "OCPP 2.0.1-only command", nil)
+			return b
+		}
+		b, _ := rpc.BuildCallResult(msg.UniqueID, map[string]any{"status": "Accepted"})
+		return b
+	case "SetChargingProfile", "ClearChargingProfile",
 		"ChangeAvailability", "Reset", "TriggerMessage":
 		if msg.Action == "SetChargingProfile" {
 			s.applySimChargingProfile(msg.Payload)
@@ -879,10 +1114,6 @@ func (s *simState) handleServerCall(msg *rpc.Message, logf func(string, ...any))
 		b, _ := rpc.BuildCallResult(msg.UniqueID, map[string]any{"status": "Accepted"})
 		return b
 	case "UnlockConnector":
-		if s.proto == rpc.Version201 {
-			b, _ := rpc.BuildCallResult(msg.UniqueID, map[string]any{"status": "Unlocked"})
-			return b
-		}
 		b, _ := rpc.BuildCallResult(msg.UniqueID, map[string]any{"status": "Unlocked"})
 		return b
 	default:
@@ -989,13 +1220,57 @@ func parseChargeArgs(s string, defaultAmps int64) (amps, mins int64) {
 	return amps, mins
 }
 
+func readMCPLine(r *bufio.Reader, limit int) ([]byte, bool, error) {
+	var buf []byte
+	tooLong := false
+	for {
+		frag, isPrefix, err := r.ReadLine()
+		if len(frag) > 0 && !tooLong {
+			if len(buf)+len(frag) > limit {
+				tooLong = true
+				buf = nil
+			} else {
+				buf = append(buf, frag...)
+			}
+		}
+		if err != nil {
+			return buf, tooLong, err
+		}
+		if !isPrefix {
+			return buf, tooLong, nil
+		}
+	}
+}
+
 func cmdMCP(stdin io.Reader, stdout, _ io.Writer) int {
-	scanner := bufio.NewScanner(stdin)
-	scanner.Buffer(make([]byte, 0, 64*1024), 4<<20)
+	const maxMCPBytes = 4 << 20
+	reader := bufio.NewReaderSize(stdin, 64*1024)
 	enc := json.NewEncoder(stdout)
-	for scanner.Scan() {
-		line := bytes.TrimSpace(scanner.Bytes())
+	for {
+		line, tooLong, rerr := readMCPLine(reader, maxMCPBytes)
+		if tooLong {
+			_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": nil, "error": map[string]any{"code": -32600, "message": "request exceeds 4 MiB limit"}})
+			if rerr == io.EOF {
+				break
+			}
+			continue
+		}
+		if rerr != nil && len(line) == 0 {
+			break
+		}
+		line = bytes.TrimSpace(line)
 		if len(line) == 0 {
+			if rerr == io.EOF {
+				break
+			}
+			continue
+		}
+		if line[0] != '{' {
+			if line[0] == '[' || json.Valid(line) {
+				_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": nil, "error": map[string]any{"code": -32600, "message": "invalid request"}})
+			} else {
+				_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": nil, "error": map[string]any{"code": -32700, "message": "parse error"}})
+			}
 			continue
 		}
 		var rawMap map[string]json.RawMessage
@@ -1014,7 +1289,14 @@ func cmdMCP(stdin io.Reader, stdout, _ io.Writer) int {
 			_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": nil, "error": map[string]any{"code": -32700, "message": "parse error"}})
 			continue
 		}
+		if req.JSONRPC != "2.0" || strings.TrimSpace(req.Method) == "" {
+			_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"code": -32600, "message": "invalid request"}})
+			continue
+		}
 		if !hasID {
+			if rerr == io.EOF {
+				break
+			}
 			continue
 		}
 		resp := map[string]any{"jsonrpc": "2.0", "id": req.ID}
@@ -1041,7 +1323,14 @@ func cmdMCP(stdin io.Reader, stdout, _ io.Writer) int {
 				Name      string         `json:"name"`
 				Arguments map[string]any `json:"arguments"`
 			}
-			_ = json.Unmarshal(req.Params, &call)
+			if len(bytes.TrimSpace(req.Params)) == 0 {
+				resp["error"] = map[string]any{"code": -32602, "message": "invalid params"}
+				break
+			}
+			if err := json.Unmarshal(req.Params, &call); err != nil || strings.TrimSpace(call.Name) == "" {
+				resp["error"] = map[string]any{"code": -32602, "message": "invalid params"}
+				break
+			}
 			res, err := handleMCPTool(call.Name, call.Arguments)
 			if err != nil {
 				resp["result"] = map[string]any{"isError": true, "content": []map[string]string{{"type": "text", "text": err.Error()}}}
@@ -1053,6 +1342,9 @@ func cmdMCP(stdin io.Reader, stdout, _ io.Writer) int {
 			resp["error"] = map[string]any{"code": -32601, "message": "method not found"}
 		}
 		_ = enc.Encode(resp)
+		if rerr == io.EOF {
+			break
+		}
 	}
 	return 0
 }
@@ -1066,11 +1358,51 @@ func handleMCPTool(name string, args map[string]any) (any, error) {
 	case "ocpplint_check":
 		return state.LintJSONL([]byte(str("trace")), parseProtoHint(str("proto"))), nil
 	case "ocpplint_normalize":
-		msg, err := rpc.ParseMessage([]byte(str("frame")))
+		raw := bytes.TrimSpace([]byte(str("frame")))
+		hint := parseProtoHint(str("proto"))
+		if bytes.Contains(raw, []byte("\n")) {
+			var out []*rpc.NormalizedFrame
+			sc := bufio.NewScanner(bytes.NewReader(raw))
+			sc.Buffer(make([]byte, 0, 64*1024), 4<<20)
+			for sc.Scan() {
+				line := bytes.TrimSpace(sc.Bytes())
+				if len(line) == 0 || bytes.HasPrefix(line, []byte("#")) || bytes.HasPrefix(line, []byte("//")) {
+					continue
+				}
+				fb := line
+				if line[0] == '{' {
+					var env state.TraceEntry
+					if err := json.Unmarshal(line, &env); err == nil && len(env.Frame) > 0 {
+						fb = env.Frame
+					}
+				}
+				msg, err := rpc.ParseMessage(fb)
+				if err != nil {
+					return nil, err
+				}
+				if msg.TypeID != rpc.MessageTypeCall {
+					continue
+				}
+				nf, err := rpc.NormalizeCall(hint, msg)
+				if err != nil {
+					return nil, err
+				}
+				out = append(out, nf)
+			}
+			return out, sc.Err()
+		}
+		fb := raw
+		if len(raw) > 0 && raw[0] == '{' {
+			var env state.TraceEntry
+			if err := json.Unmarshal(raw, &env); err == nil && len(env.Frame) > 0 {
+				fb = env.Frame
+			}
+		}
+		msg, err := rpc.ParseMessage(fb)
 		if err != nil {
 			return nil, err
 		}
-		return rpc.NormalizeCall(parseProtoHint(str("proto")), msg)
+		return rpc.NormalizeCall(hint, msg)
 	case "ocpplint_explain":
 		return dict.Explain(str("query")), nil
 	case "ocpplint_redact":

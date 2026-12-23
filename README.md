@@ -89,7 +89,7 @@ ocppconform --base-url https://api.ocpphook.dev --web-url https://ocpphook.dev -
 | --- | --- | --- |
 | Best for | Offline `.jsonl` trace linting, `dnoe/ocpplint@v0` CI gating, `sim` virtual charger tests, RFID redaction, vendor lookups & `ocpplint mcp` | Always-on public `wss://ws.ocpphook.dev/{tenant}/{cp_id}` termination for real EV chargers |
 | Charger Fleet & Downlink | Simulated chargers, offline GitHub Action & offline trace normalization | Managed OCPP 1.6-J/2.0.1 WebSocket proxy, edge Heartbeat absorption, serialized 1-in-flight `CALL` queue, HMAC webhooks & `Authorize` callouts |
-| Pricing & OEM Rights | `$0` (MIT open source) | `$0/mo` Sandbox (2 chargers); `$19/mo` Starter (15 chargers + `$1.50`/extra); `$89/mo` Network (100 chargers + `$1.00`/extra); `$249/mo` Scale (400 chargers + `$0.60`/extra); `$0` OEM royalties |
+| Pricing & OEM Rights | `$0` (MIT open source) | `$0/mo` Sandbox (2 chargers); `$29/mo` Starter (15 chargers + `$1.50`/extra); `$99/mo` Network (100 chargers + `$1.00`/extra); `$299/mo` Scale (400 chargers + `$0.60`/extra); `$0` OEM royalties |
 
 ## Exit Codes
 
