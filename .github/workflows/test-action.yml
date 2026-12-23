@@ -13,7 +13,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Lint sample OCPP 1.6-J & 2.0.1 traces (offline action)
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25"
+
+      - name: Lint sample OCPP 1.6-J & 2.0.1 traces (offline action from source)
         id: lint
         uses: ./
         with:
@@ -21,10 +25,34 @@ jobs:
             examples/valid_session_16.jsonl
             examples/valid_session_201.jsonl
           proto: auto
-          version: latest
+          version: source
 
       - name: Verify action outputs
         shell: bash
         run: |
           test "${{ steps.lint.outputs.checked }}" = "2"
           test "${{ steps.lint.outputs.failed }}" = "0"
+
+      - name: Create invalid trace fixture
+        shell: bash
+        run: |
+          cat <<'EOF' > "${RUNNER_TEMP}/invalid_trace.jsonl"
+          [2,"c1","BootNotification",{"chargePointVendor":"Test","chargePointModel":"X"}]
+          [2,"c2","StatusNotification",{"connectorId":1,"errorCode":"NoError","status":"Available"}]
+          EOF
+
+      - name: Verify action fails on invalid trace
+        id: lint_bad
+        continue-on-error: true
+        uses: ./
+        with:
+          files: ${{ runner.temp }}/invalid_trace.jsonl
+          proto: "1.6"
+          version: source
+
+      - name: Assert negative trace failed
+        shell: bash
+        run: |
+          test "${{ steps.lint_bad.outcome }}" = "failure"
+          test "${{ steps.lint_bad.outputs.checked }}" = "1"
+          test "${{ steps.lint_bad.outputs.failed }}" = "1"

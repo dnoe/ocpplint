@@ -53,6 +53,11 @@ runs:
           echo "Building ocpplint from source (${ACTION_PATH})..."
           (cd "${ACTION_PATH}" && go build -o "${BIN_PATH}" ./cmd/ocpplint)
         else
+          if ! [[ "${INPUT_VERSION}" =~ ^(latest|source|v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)$ ]]; then
+            echo "::error::Invalid version input: ${INPUT_VERSION}"
+            exit 1
+          fi
+
           case "${RUNNER_OS_NAME}" in
             Linux) OS="linux" ;;
             macOS) OS="darwin" ;;
@@ -162,13 +167,26 @@ runs:
             print(f"::{level} {','.join(props)}::{escape_data(msg)}")
 
 
+        def split_target_line(line: str):
+            # If the whole line is an existing path or glob match, preserve it verbatim
+            # (handles Windows backslashes and apostrophes in filenames).
+            if os.path.exists(line) or glob.glob(line, recursive=True):
+                return [line]
+            if "\\" in line and os.name == "nt":
+                return [line]
+            try:
+                return shlex.split(line, posix=(os.name != "nt"))
+            except ValueError:
+                return [line]
+
+
         def expand_targets(raw: str):
             tokens = []
             for line in raw.splitlines():
                 line = line.strip()
                 if not line or line.startswith("#"):
                     continue
-                tokens.extend(shlex.split(line))
+                tokens.extend(split_target_line(line))
 
             matched = []
             seen = set()
@@ -189,6 +207,9 @@ runs:
                             dirs[:] = sorted(d for d in dirs if not d.startswith("."))
                             for fname in sorted(files):
                                 if fname.startswith("."):
+                                    continue
+                                lower = fname.lower()
+                                if not (lower.endswith(".jsonl") or lower.endswith(".json")):
                                     continue
                                 add_file(os.path.join(root, fname))
                     elif os.path.isfile(h):
@@ -226,7 +247,7 @@ runs:
 
             diags = data.get("diagnostics") or [] if isinstance(data, dict) else []
             top_error = data.get("error") if isinstance(data, dict) else None
-            ok = (proc.returncode == 0) and (bool(data.get("ok", True)) if isinstance(data, dict) else True)
+            ok = (proc.returncode == 0) and isinstance(data, dict) and bool(data.get("ok", True))
 
             err_count = 0
             warn_count = 0
@@ -284,8 +305,9 @@ runs:
                 "| --- | --- | ---: | ---: | --- |",
             ]
             for path, status_cell, err_c, warn_c, detail in rows:
+                safe_path = str(path).replace("`", "\\`").replace("|", "\\|").replace("\n", " ")
                 safe_detail = str(detail).replace("|", "\\|").replace("\n", " ")
-                lines.append(f"| `{path}` | {status_cell} | {err_c} | {warn_c} | {safe_detail} |")
+                lines.append(f"| `{safe_path}` | {status_cell} | {err_c} | {warn_c} | {safe_detail} |")
             lines.extend([
                 "",
                 "<sub>Offline check by [ocpplint](https://github.com/dnoe/ocpplint) · Need hosted OCPP 1.6-J/2.0.1 WebSocket termination & webhooks? See [ocpphook.dev](https://ocpphook.dev).</sub>",

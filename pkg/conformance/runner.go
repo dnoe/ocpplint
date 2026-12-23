@@ -224,37 +224,37 @@ func runOfflineChecks(corpus *Corpus, record func(CheckResult)) {
 			ok = false
 			detail = fmt.Sprintf("event_type=%q want %q", nf.EventType, tc.ExpectEventType)
 		}
-		if ok && tc.ExpectEnergyWh != 0 && nf.Metrics.EnergyRegisterWh != tc.ExpectEnergyWh {
+		if ok && tc.ExpectEnergyWh != nil && nf.Metrics.EnergyRegisterWh != *tc.ExpectEnergyWh {
 			ok = false
-			detail = fmt.Sprintf("energy_wh=%d want %d", nf.Metrics.EnergyRegisterWh, tc.ExpectEnergyWh)
+			detail = fmt.Sprintf("energy_wh=%d want %d", nf.Metrics.EnergyRegisterWh, *tc.ExpectEnergyWh)
 		}
-		if ok && tc.ExpectPowerMw != 0 && nf.Metrics.PowerActiveImportMw != tc.ExpectPowerMw {
+		if ok && tc.ExpectPowerMw != nil && nf.Metrics.PowerActiveImportMw != *tc.ExpectPowerMw {
 			ok = false
-			detail = fmt.Sprintf("power_mw=%d want %d", nf.Metrics.PowerActiveImportMw, tc.ExpectPowerMw)
+			detail = fmt.Sprintf("power_mw=%d want %d", nf.Metrics.PowerActiveImportMw, *tc.ExpectPowerMw)
 		}
 		if ok && tc.ExpectPowerKW != "" && nf.Metrics.PowerKW != tc.ExpectPowerKW {
 			ok = false
 			detail = fmt.Sprintf("power_kw=%q want %q", nf.Metrics.PowerKW, tc.ExpectPowerKW)
 		}
-		if ok && tc.ExpectCurrentMa != 0 && nf.Metrics.CurrentImportMa != tc.ExpectCurrentMa {
+		if ok && tc.ExpectCurrentMa != nil && nf.Metrics.CurrentImportMa != *tc.ExpectCurrentMa {
 			ok = false
-			detail = fmt.Sprintf("current_ma=%d want %d", nf.Metrics.CurrentImportMa, tc.ExpectCurrentMa)
+			detail = fmt.Sprintf("current_ma=%d want %d", nf.Metrics.CurrentImportMa, *tc.ExpectCurrentMa)
 		}
-		if ok && tc.ExpectVoltageMv != 0 && nf.Metrics.VoltageMv != tc.ExpectVoltageMv {
+		if ok && tc.ExpectVoltageMv != nil && nf.Metrics.VoltageMv != *tc.ExpectVoltageMv {
 			ok = false
-			detail = fmt.Sprintf("voltage_mv=%d want %d", nf.Metrics.VoltageMv, tc.ExpectVoltageMv)
+			detail = fmt.Sprintf("voltage_mv=%d want %d", nf.Metrics.VoltageMv, *tc.ExpectVoltageMv)
 		}
-		if ok && tc.ExpectFrequencyMhz != 0 && nf.Metrics.FrequencyMhz != tc.ExpectFrequencyMhz {
+		if ok && tc.ExpectFrequencyMhz != nil && nf.Metrics.FrequencyMhz != *tc.ExpectFrequencyMhz {
 			ok = false
-			detail = fmt.Sprintf("frequency_mhz=%d want %d", nf.Metrics.FrequencyMhz, tc.ExpectFrequencyMhz)
+			detail = fmt.Sprintf("frequency_mhz=%d want %d", nf.Metrics.FrequencyMhz, *tc.ExpectFrequencyMhz)
 		}
-		if ok && tc.ExpectSoCBp != 0 && nf.Metrics.SoCBp != tc.ExpectSoCBp {
+		if ok && tc.ExpectSoCBp != nil && nf.Metrics.SoCBp != *tc.ExpectSoCBp {
 			ok = false
-			detail = fmt.Sprintf("soc_bp=%d want %d", nf.Metrics.SoCBp, tc.ExpectSoCBp)
+			detail = fmt.Sprintf("soc_bp=%d want %d", nf.Metrics.SoCBp, *tc.ExpectSoCBp)
 		}
-		if ok && tc.ExpectTempCX100 != 0 && nf.Metrics.TempCX100 != tc.ExpectTempCX100 {
+		if ok && tc.ExpectTempCX100 != nil && nf.Metrics.TempCX100 != *tc.ExpectTempCX100 {
 			ok = false
-			detail = fmt.Sprintf("temp_c_x100=%d want %d", nf.Metrics.TempCX100, tc.ExpectTempCX100)
+			detail = fmt.Sprintf("temp_c_x100=%d want %d", nf.Metrics.TempCX100, *tc.ExpectTempCX100)
 		}
 		if ok && tc.ExpectTimestamp != "" && nf.ChargerTimestamp != tc.ExpectTimestamp {
 			ok = false
@@ -283,6 +283,8 @@ func runOfflineChecks(corpus *Corpus, record func(CheckResult)) {
 	}
 }
 
+const maxConformanceBodyBytes = 1 << 20
+
 func runPublicChecks(ctx context.Context, cli *http.Client, webURL string, record func(CheckResult)) {
 	for _, p := range []string{"/healthz", "/llms.txt", "/openapi.json", "/sitemap.xml", "/robots.txt"} {
 		start := time.Now()
@@ -290,7 +292,7 @@ func runPublicChecks(ctx context.Context, cli *http.Client, webURL string, recor
 		resp, err := cli.Do(req)
 		ok := err == nil && resp.StatusCode == http.StatusOK
 		if resp != nil {
-			_, _ = io.Copy(io.Discard, resp.Body)
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxConformanceBodyBytes))
 			resp.Body.Close()
 		}
 		record(CheckResult{Name: "public_get_" + strings.Trim(p, "/"), Category: "public", Passed: ok, DurationMs: time.Since(start).Milliseconds()})
@@ -308,7 +310,7 @@ func runPublicChecks(ctx context.Context, cli *http.Client, webURL string, recor
 		resp, err := cli.Do(req)
 		ok := err == nil && resp.StatusCode == http.StatusForbidden
 		if resp != nil {
-			_, _ = io.Copy(io.Discard, resp.Body)
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxConformanceBodyBytes))
 			resp.Body.Close()
 		}
 		record(CheckResult{Name: "fail_closed_" + strings.Trim(check.path, "/"), Category: "public", Passed: ok, DurationMs: time.Since(start).Milliseconds()})
@@ -321,7 +323,7 @@ func runPublicChecks(ctx context.Context, cli *http.Client, webURL string, recor
 	ok := err == nil && resp.StatusCode == http.StatusOK
 	if resp != nil {
 		var out map[string]any
-		_ = json.NewDecoder(resp.Body).Decode(&out)
+		_ = json.NewDecoder(io.LimitReader(resp.Body, maxConformanceBodyBytes)).Decode(&out)
 		resp.Body.Close()
 		if v, _ := out["ok"].(bool); !v {
 			ok = false
@@ -339,7 +341,7 @@ func runAuthChecks(ctx context.Context, cli *http.Client, apiURL, apiKey string,
 	resp, err := cli.Do(req)
 	ok := err == nil && resp.StatusCode == http.StatusOK
 	if resp != nil {
-		_, _ = io.Copy(io.Discard, resp.Body)
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxConformanceBodyBytes))
 		resp.Body.Close()
 	}
 	record(CheckResult{Name: "auth_normalize_201", Category: "auth", Passed: ok, DurationMs: time.Since(start).Milliseconds()})

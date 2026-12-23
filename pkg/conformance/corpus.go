@@ -23,14 +23,14 @@ type GoldenCase struct {
 	ExpectOK           bool        `json:"expect_ok"`
 	ExpectDiagCode     string      `json:"expect_diag_code,omitempty"`
 	ExpectEventType    string      `json:"expect_event_type,omitempty"`
-	ExpectEnergyWh     int64       `json:"expect_energy_wh,omitempty"`
-	ExpectPowerMw      int64       `json:"expect_power_mw,omitempty"`
+	ExpectEnergyWh     *int64      `json:"expect_energy_wh,omitempty"`
+	ExpectPowerMw      *int64      `json:"expect_power_mw,omitempty"`
 	ExpectPowerKW      string      `json:"expect_power_kw,omitempty"`
-	ExpectCurrentMa    int64       `json:"expect_current_ma,omitempty"`
-	ExpectVoltageMv    int64       `json:"expect_voltage_mv,omitempty"`
-	ExpectFrequencyMhz int64       `json:"expect_frequency_mhz,omitempty"`
-	ExpectSoCBp        int64       `json:"expect_soc_bp,omitempty"`
-	ExpectTempCX100    int64       `json:"expect_temp_c_x100,omitempty"`
+	ExpectCurrentMa    *int64      `json:"expect_current_ma,omitempty"`
+	ExpectVoltageMv    *int64      `json:"expect_voltage_mv,omitempty"`
+	ExpectFrequencyMhz *int64      `json:"expect_frequency_mhz,omitempty"`
+	ExpectSoCBp        *int64      `json:"expect_soc_bp,omitempty"`
+	ExpectTempCX100    *int64      `json:"expect_temp_c_x100,omitempty"`
 	ExpectTimestamp    string      `json:"expect_timestamp,omitempty"`
 	ExpectQuirk        string      `json:"expect_quirk,omitempty"`
 }
