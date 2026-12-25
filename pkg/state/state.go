@@ -210,6 +210,7 @@ func (l *Linter) FeedLine(lineNo int, line []byte) {
 		if msg.Action == "SetChargingProfile" {
 			l.checkChargingProfile(lineNo, msg.Payload)
 		}
+		l.checkPnCCall(lineNo, msg.Action, msg.Payload)
 
 	case rpc.MessageTypeCallResult, rpc.MessageTypeCallError:
 		if msg.TypeID == rpc.MessageTypeCallError {

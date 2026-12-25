@@ -1,0 +1,10 @@
+{"dir":"cp->csms","frame":[2,"pnc-1","SignCertificate",{"csr":"-----BEGIN CERTIFICATE REQUEST-----\nMIIBMTCB2gIBADAdMRswGQYDVQQDDBJDUC1QTkMtMDEtMjAxLURFTU8wWTATBgcq\n-----END CERTIFICATE REQUEST-----\n","certificateType":"V2GCertificate"}]}
+{"dir":"csms->cp","frame":[3,"pnc-1",{"status":"Accepted"}]}
+{"dir":"csms->cp","frame":[2,"pnc-2","CertificateSigned",{"certificateChain":"-----BEGIN CERTIFICATE-----\nMIIBkTCB+wIJAKJ3d2FuZ2xlZDEwCgYIKoZIzj0EAwIwGzEZMBcGA1UEAwwQVjJH\n-----END CERTIFICATE-----\n","certificateType":"V2GCertificate"}]}
+{"dir":"cp->csms","frame":[3,"pnc-2",{"status":"Accepted"}]}
+{"dir":"csms->cp","frame":[2,"pnc-3","InstallCertificate",{"certificateType":"V2GRootCertificate","certificate":"-----BEGIN CERTIFICATE-----\nMIIBkTCB+wIJAKJ3d2FuZ2xlZDEwCgYIKoZIzj0EAwIwGzEZMBcGA1UEAwwQVjJH\n-----END CERTIFICATE-----\n"}]}
+{"dir":"cp->csms","frame":[3,"pnc-3",{"status":"Accepted"}]}
+{"dir":"cp->csms","frame":[2,"pnc-4","Get15118EVCertificate",{"iso15118SchemaVersion":"urn:iso:15118:2:2013:MsgDef","action":"Install","exiRequest":"gAEBABI="}]}
+{"dir":"csms->cp","frame":[3,"pnc-4",{"status":"Accepted","exiResponse":"gAEBAQ=="}]}
+{"dir":"cp->csms","frame":[2,"pnc-5","GetCertificateStatus",{"ocspRequestData":{"hashAlgorithm":"SHA256","issuerNameHash":"A1B2C3D4","issuerKeyHash":"E5F60718","serialNumber":"0123ABCD","responderURL":"https://ocsp.example.com/status"}}]}
+{"dir":"csms->cp","frame":[3,"pnc-5",{"status":"Accepted","ocspResult":"MIGf"}]}
