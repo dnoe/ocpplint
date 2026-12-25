@@ -1289,8 +1289,20 @@ func cmdMCP(stdin io.Reader, stdout, _ io.Writer) int {
 			_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": nil, "error": map[string]any{"code": -32700, "message": "parse error"}})
 			continue
 		}
+		if hasID {
+			rawID := bytes.TrimSpace(rawMap["id"])
+			validID := len(rawID) > 0 && (rawID[0] == '"' || rawID[0] == '-' || (rawID[0] >= '0' && rawID[0] <= '9') || bytes.Equal(rawID, []byte("null")))
+			if !validID {
+				_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": nil, "error": map[string]any{"code": -32600, "message": "invalid request: id must be string, number, or null"}})
+				continue
+			}
+		}
 		if req.JSONRPC != "2.0" || strings.TrimSpace(req.Method) == "" {
-			_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"code": -32600, "message": "invalid request"}})
+			respID := req.ID
+			if !hasID {
+				respID = nil
+			}
+			_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": respID, "error": map[string]any{"code": -32600, "message": "invalid request"}})
 			continue
 		}
 		if !hasID {

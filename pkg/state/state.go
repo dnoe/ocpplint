@@ -559,12 +559,9 @@ func (l *Linter) checkStopTransactionData(lineNo int, nf *rpc.NormalizedFrame, r
 				continue
 			}
 			raw := strings.Trim(strings.TrimSpace(string(sv.Value)), `"`)
-			wh, err := rpc.ParseDecimalScaled(raw, 0)
+			wh, err := rpc.ConvertEnergyWh(raw, sv.Unit)
 			if err != nil {
 				continue
-			}
-			if strings.EqualFold(strings.TrimSpace(sv.Unit), "kWh") {
-				wh *= 1000
 			}
 			if hasPrev && wh < prevWh {
 				l.addDiag(lineNo, "error", "ERR_METER_REGISTER_REGRESSION",
