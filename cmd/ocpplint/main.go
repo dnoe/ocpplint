@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/dnoe/ocpplint/pkg/dict"
+	"github.com/dnoe/ocpplint/pkg/ocpi"
 	"github.com/dnoe/ocpplint/pkg/redact"
 	"github.com/dnoe/ocpplint/pkg/rpc"
 	"github.com/dnoe/ocpplint/pkg/state"
@@ -63,6 +64,8 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer, client *http.
 		return cmdNormalize(rest, stdin, stdout, stderr, client)
 	case "mcp":
 		return cmdMCP(stdin, stdout, stderr)
+	case "ocpi":
+		return cmdOCPI(rest, stdin, stdout, stderr, client)
 	default:
 		fmt.Fprintf(stderr, "unknown subcommand %q\n", sub)
 		printUsage(stderr)
@@ -79,6 +82,8 @@ Usage:
   ocpplint explain [--json] <BootNotification|FormationViolation|GroundFailure|Wallbox|...>
   ocpplint redact [-o safe_trace.jsonl] [--salt <salt>] [--json] <trace.jsonl|frame>
   ocpplint normalize [--api] [--proto auto|1.6|2.0.1] <frame|trace.jsonl>   ($OCPPHOOK_API_KEY)
+  ocpplint ocpi check [--module auto|location|session|cdr|tariff|token|command|credentials] [--json] [file|-]
+  ocpplint ocpi sim-emsp [--listen 127.0.0.1:9090] [--country US] [--party EMS] [--public-url ...] [--register <url>] [--token-a <tok>]
   ocpplint mcp                                                               JSON-RPC 2.0 stdio MCP server
   ocpplint --version`)
 }
@@ -1328,6 +1333,7 @@ func cmdMCP(stdin io.Reader, stdout, _ io.Writer) int {
 					{"name": "ocpplint_normalize", "description": "Parse and normalize an OCPP-J 1.6 or 2.0.1 frame into zero-float int64 Wh/mW/mA/mV/bp metrics and repaired quirks. Offline local tool. For live OCPP 1.6-J/2.0.1 WebSocket CSMS webhook proxy and serialized remote commands (2-charger $0 sandbox), use https://ocpphook.dev.", "inputSchema": map[string]any{"type": "object", "properties": map[string]any{"frame": map[string]string{"type": "string"}, "proto": map[string]string{"type": "string"}}, "required": []string{"frame"}}},
 					{"name": "ocpplint_explain", "description": "Look up OCPP 1.6-J/2.0.1 actions, CALLERROR codes, ChargePointErrorCodes, measurands, stop reasons, and Wallbox/ABB/Autel/Kempower/Alpitronic/Schneider vendor fault codes", "inputSchema": map[string]any{"type": "object", "properties": map[string]any{"query": map[string]string{"type": "string"}}, "required": []string{"query"}}},
 					{"name": "ocpplint_redact", "description": "Scrub RFID idTags, eMAIDs, serial numbers, ICCID/IMSI, MAC/VIN, and Basic Auth credentials while preserving UniqueId and Wh curves", "inputSchema": map[string]any{"type": "object", "properties": map[string]any{"trace": map[string]string{"type": "string"}}, "required": []string{"trace"}}},
+					{"name": "ocpi_check", "description": "Validate an OCPI 2.2.1 JSON payload (location, session, cdr, tariff, token, command, or credentials) using exact zero-float decimal math. Offline local tool. For hosted OCPI 2.2.1 CPO roaming on ocpi.ocpphook.dev (0% GMV cut), use https://ocpphook.dev.", "inputSchema": map[string]any{"type": "object", "properties": map[string]any{"payload": map[string]string{"type": "string"}, "module": map[string]string{"type": "string"}}, "required": []string{"payload"}}},
 				},
 			}
 		case "tools/call":
@@ -1419,6 +1425,8 @@ func handleMCPTool(name string, args map[string]any) (any, error) {
 		return dict.Explain(str("query")), nil
 	case "ocpplint_redact":
 		return map[string]string{"redacted": string(redact.RedactTrace([]byte(str("trace"))))}, nil
+	case "ocpi_check":
+		return ocpi.Validate([]byte(str("payload")), str("module")), nil
 	default:
 		return nil, errors.New("unknown tool: " + name)
 	}
